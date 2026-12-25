@@ -189,15 +189,26 @@ layer(TestLayer, { excludeTestServices: true })("routing", (it) => {
 		);
 	}
 
-	it.effect("follows redirects below the path of the fallback URL", () =>
+	it.effect("maps redirects and cookies below the path of the fallback URL", () =>
 		Effect.gen(function* () {
-			const { dev, snapshot } = yield* setup({ devPath: "/dev" });
-			const { url } = findInstance(snapshot, "shop");
+			const { dev, runtime, snapshot } = yield* setup({ devPath: "/dev" });
+			const { id, url } = findInstance(snapshot, "shop");
 			for (const origin of ["", dev.url]) {
 				const location = yield* fetchRedirect(url, `${origin}/dev/account?a=1`);
 				yield* fetchText(url, location);
 				assert.strictEqual(dev.requests.at(-1), "GET /dev/account?a=1");
 			}
+			assert.deepStrictEqual((yield* fetchText(url)).headers["set-cookie"], [
+				"session=1; Path=/; HttpOnly",
+				"admin=1; Path=/admin",
+				"other=1; Path=/",
+			]);
+
+			yield* runtime.client.instances.start({ params: { id } });
+			yield* waitForStatus(runtime, id, "running");
+			assert.deepStrictEqual((yield* fetchText(url)).headers["set-cookie"], [
+				"session=1; Path=/dev",
+			]);
 		}),
 	);
 

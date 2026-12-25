@@ -19,7 +19,10 @@ const server = createServer(async (request, response) => {
 	}
 	let body = "";
 	for await (const chunk of request) body += chunk;
-	response.writeHead(request.url === "/fail" ? 500 : 200, { "content-type": "application/json" });
+	response.writeHead(request.url === "/fail" ? 500 : 200, {
+		"content-type": "application/json",
+		"set-cookie": "session=1; Path=/dev",
+	});
 	response.end(JSON.stringify({ marker, pid: process.pid, headers: request.headers, body }));
 });
 

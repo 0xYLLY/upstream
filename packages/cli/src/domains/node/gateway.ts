@@ -8,7 +8,13 @@ import { createProxyServer } from "httpxy";
 import type { ProxyServerOptions } from "httpxy";
 
 import type { RouteTarget } from "@upstreamhq/contracts";
-import { Gateway, localizeRedirect, RouteTable, TARGET_HEADER } from "../../features/routing";
+import {
+	Gateway,
+	localizeCookie,
+	localizeRedirect,
+	RouteTable,
+	TARGET_HEADER,
+} from "../../features/routing";
 
 type Options = { port: number };
 
@@ -107,13 +113,19 @@ export const layerGateway = ({ port }: Options) =>
 					return;
 				}
 				repairHead(response);
-				const { location } = response.headers;
-				if (target?.kind === "dev" && location !== undefined)
-					response.headers.location = localizeRedirect({
-						location,
-						fallback: target.url,
-						requestUrl: request.url ?? "/",
-					});
+				if (target?.kind === "dev") {
+					const { location, "set-cookie": cookies } = response.headers;
+					if (location !== undefined)
+						response.headers.location = localizeRedirect({
+							location,
+							fallback: target.url,
+							requestUrl: request.url ?? "/",
+						});
+					if (cookies !== undefined)
+						response.headers["set-cookie"] = cookies.map((cookie) =>
+							localizeCookie(cookie, target.url),
+						);
+				}
 				delete response.headers[TARGET_HEADER];
 				// This header describes the connection to the target, not the one to the client.
 				delete response.headers.connection;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { localizeRedirect } from "../src/features/routing/redirect";
+import { localizeCookie, localizeRedirect } from "../src/features/routing/localize";
 
 const DEV = "http://127.0.0.1:4000/dev";
 
@@ -51,6 +51,14 @@ describe("localizeRedirect", () => {
 		expect(redirect(location, "http://dev.example")).toBe(location);
 	});
 
+	it("keeps an HTTP location on the gateway when the fallback uses HTTPS", () => {
+		expect(redirect("http://dev.example/home", "https://dev.example")).toBe("/home");
+		expect(redirect("http://dev.example/dev/home", "https://dev.example/dev")).toBe("/home");
+		expect(redirect("http://dev.example:8443/home", "https://dev.example:8443")).toBe("/home");
+		const otherPort = "http://dev.example:8080/home";
+		expect(redirect(otherPort, "https://dev.example")).toBe(otherPort);
+	});
+
 	it("does not repeat a redirect that only changes the fallback's trailing slash", () => {
 		expect(redirect("/dev/", DEV, "/?a=1")).toBe("http://127.0.0.1:4000/dev/");
 		expect(redirect("/dev", `${DEV}/`, "/")).toBe("http://127.0.0.1:4000/dev");
@@ -62,5 +70,35 @@ describe("localizeRedirect", () => {
 		expect(new URL(location, "http://api.localhost:4781").href).toBe(
 			"http://api.localhost:4781//example.com",
 		);
+	});
+});
+
+describe("localizeCookie", () => {
+	it.each([
+		["a=1; Path=/dev", "a=1; Path=/"],
+		["a=1; Path=/dev/", "a=1; Path=/"],
+		["a=1; Path=/dev/admin", "a=1; Path=/admin"],
+		[
+			"a=1; HttpOnly; path = /dev/admin ; Max-Age=60; SameSite=Lax",
+			"a=1; HttpOnly; path = /admin; Max-Age=60; SameSite=Lax",
+		],
+	])("removes the fallback's path from %j", (cookie, expected) => {
+		expect(localizeCookie(cookie, DEV)).toBe(expected);
+		expect(localizeCookie(cookie, `${DEV}/`)).toBe(expected);
+	});
+
+	it.each([
+		"a=1",
+		"a=1; Path=/",
+		"a=1; Path=/development",
+		"a=1; Path=/other/dev",
+		"path=/dev; Secure",
+		"a=1; Path; Secure",
+	])("leaves %j alone", (cookie) => {
+		expect(localizeCookie(cookie, DEV)).toBe(cookie);
+	});
+
+	it("leaves paths alone when the fallback has none", () => {
+		expect(localizeCookie("a=1; Path=/dev", "http://dev.example")).toBe("a=1; Path=/dev");
 	});
 });
