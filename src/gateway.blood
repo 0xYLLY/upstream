@@ -1,0 +1,248 @@
+namespace upstream
+
+struct Destination {
+    local: bool
+    host: str
+    port: u16
+    /// The Host header that dev expects. A local process sees the browser's own Host.
+    authority: str
+    v6: bool
+}
+
+priv fn Destination.kind(d: Destination) -> str { if d.local { "local" } else { "dev" } }
+
+/// The instance id in `<id>.localhost:<port>`.
+pub fn id_in_host(host: str) -> Option<str> {
+    let name = (host.split_once(":") ?? std.text.Pair { before: host.clone(), after: "" }).before
+    if !name.ends_with(".localhost") { return .None }
+    .Some(name[..name.len() - 10].clone())
+}
+
+/// Reads the target once. The caller must not ask again for the same request, because a request
+/// that reached one target must never reach the other.
+priv fn choose(state: std.sync.Mutex<State>, id: str) -> Option<Destination> {
+    state.with { mut s =>
+        let .Some(n) = s.index_of(id) else { return .None }
+        if s.instances[n].slot.is_local() {
+            return .Some(Destination { local: true, host: "", port: s.instances[n].port, authority: "", v6: s.instances[n].v6 })
+        }
+        let url = http.parse_url(s.instances[n].fallback) ?? return .None
+        let name = if url.host.contains(":") && !url.host.starts_with("[") { "[${url.host}]" } else { url.host.clone() }
+        let authority = if url.port == 80 { name } else { "$name:${url.port}" }
+        .Some(Destination { local: false, host: url.host.clone(), port: url.port, authority, v6: false })
+    }
+}
+
+priv fn dial(to: Destination) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let wait = Option.Some(std.os.Timespec { sec: 10, nsec: 0 })
+    if to.local {
+        return std.sys.Net.connect(if to.v6 { .localhost_v6(to.port) } else { .localhost(to.port) }, wait)?
+    }
+    if (try std.sys.SocketAddr.parse_ip(to.host, to.port)).ok() is .Some(addr) { return std.sys.Net.connect(addr, wait)? }
+    let last = std.sys.io(.NotFound, to.host)
+    for ip in std.sys.Dns.resolve(to.host) ?? [] {
+        let addr = std.sys.SocketAddr.parse_ip(ip, to.port) ?? continue
+        match move (try std.sys.Net.connect(addr, wait)) {
+            .Ok(fd) => return move fd,
+            .Err(e) => { last = e },
+        }
+    }
+    fail last
+}
+
+priv fn name_of(line: [u8]) -> str {
+    let end = line.find_byte(0, line.len(), ':')
+    std.text.from_utf8_lossy(line[0..end]).lower()
+}
+
+/// Copies a message head without the named headers, then adds `extra`.
+pub fn rewrite_head(head: [u8], dropped: Vec<str>, extra: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(head.len() + 256)
+    let at: u64 = 0
+    let first = true
+    while at < head.len() {
+        let start = at
+        let end = std.bytes.next_line(head, mut at)
+        if start == end { break }
+        let line = head[start..end]
+        if first || !dropped.contains(name_of(line)) {
+            out.push_bytes(line)
+            out.push_str("\r\n")
+        }
+        first = false
+    }
+    out.push_str(extra)
+    out.push_str("\r\n")
+    out
+}
+
+/// Keeps the browser on the service URL when dev redirects to its own address. Returns the new
+/// Location, or `None` for a redirect that needs no change.
+pub fn moved_location(head: [u8], from: str, to: str) -> Option<str> {
+    let at: u64 = 0
+    while at < head.len() {
+        let start = at
+        let end = std.bytes.next_line(head, mut at)
+        let line = head[start..end]
+        if name_of(line) != "location" { continue }
+        let value = std.text.from_utf8_lossy(line[9..]).trim()
+        if !value.starts_with(from) { return .None }
+        let rest = value[from.len()..].clone()
+        if !rest.is_empty() && !rest.starts_with("/") && !rest.starts_with("?") && !rest.starts_with("#") { return .None }
+        return .Some("$to$rest")
+    }
+    .None
+}
+
+/// Every request gets its own connection to its target, so a later request can go elsewhere.
+priv fn request_for(to: Destination, rx: std.bytes.Bytes, end: u64, upgrade: bool) -> std.bytes.Bytes {
+    let dropped: Vec<str> = ["keep-alive", "proxy-connection"]
+    let extra = ""
+    if !upgrade {
+        dropped.push("connection")
+        extra.push("Connection: close\r\n")
+    }
+    if !to.local {
+        dropped.push("host")
+        extra.push("Host: ${to.authority}\r\n")
+    }
+    let out = rewrite_head(rx.view_range(0, end), dropped, extra)
+    out.push_bytes(rx.view_range(end, rx.len()))
+    out
+}
+
+priv fn status_of(head: [u8]) -> Option<u16> {
+    if head.len() < 12 || !std.bytes.of_str("HTTP/1.").eq(head[0..7].to_vec()) { return .None }
+    let digits = std.text.from_utf8_slice(head[9..12]) ?? return .None
+    let status = std.num.parse_u64(digits) ?? return .None
+    .Some(status.to_u16())
+}
+
+/// How long a target may stay silent once the client has finished sending. A client that left
+/// completely looks the same at first, so this also bounds how long it can hold a worker.
+priv const SILENCE_NS: u64 = 5_000_000_000
+
+/// Counts what the target sends, so a slow but steady response is not cut off.
+@derive(Copy)
+struct Progress { reads: u64 = 0 }
+
+/// Sends the response on. Returns false when the target ended the connection before it answered.
+priv fn relay_response(from: std.os.Fd, client: std.os.Fd, to: Destination, host: str, upgrade: bool, progress: std.sync.Mutex<Progress>) -> bool
+    needs { std.sys.Net }
+    fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(READ_BYTES)
+    let scanned: u64 = 0
+    while true {
+        let end = http.scan_head(rx, mut scanned) ?? 0
+        if end == 0 {
+            // A reset counts as an end here, because the client has nothing yet.
+            if rx.len() > MAX_HEAD_BYTES || (std.sys.Net.recv_upto(from, mut rx, READ_BYTES) ?? 0) == 0 { return false }
+            continue
+        }
+        progress.with { mut p => p.reads += 1 }
+        let .Some(status) = status_of(rx) else { return false }
+        if status < 200 && status != 101 {
+            std.sys.Net.send(client, rx.view_range(0, end))?
+            rx.consume(end)
+            scanned = 0
+            continue
+        }
+        let dropped: Vec<str> = ["x-upstream-target"]
+        let extra = "x-upstream-target: ${to.kind()}\r\n"
+        if !to.local {
+            if moved_location(rx.view_range(0, end), "http://${to.authority}", "http://$host") is .Some(location) {
+                dropped.push("location")
+                extra.push("Location: $location\r\n")
+            }
+        }
+        if !(upgrade && status == 101) {
+            for name in ["connection", "keep-alive"] { dropped.push(name.clone()) }
+            extra.push("Connection: close\r\n")
+        }
+        let head = rewrite_head(rx.view_range(0, end), dropped, extra)
+        head.push_bytes(rx.view_range(end, rx.len()))
+        std.sys.Net.send(client, head)?
+        break
+    }
+    rx.clear()
+    while std.sys.Net.recv_upto(from, mut rx, READ_BYTES)? > 0 {
+        progress.with { mut p => p.reads += 1 }
+        std.sys.Net.send(client, rx)?
+        rx.clear()
+    }
+    true
+}
+
+/// Sends the rest of the request on. Returns false when the client reset the connection.
+priv fn relay_request(client: std.os.Fd, target: std.os.Fd) -> bool needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(READ_BYTES)
+    while (std.sys.Net.recv_upto(client, mut rx, READ_BYTES) ?? return false) > 0 {
+        // A target may answer without reading the whole request, so its answer still counts.
+        std.sys.Net.send(target, rx) ?? return true
+        rx.clear()
+    }
+    true
+}
+
+/// Returns when the response is complete or the target has gone silent.
+priv fn wait_for_silence(token: std.tasks.CancelToken, progress: std.sync.Mutex<Progress>) needs { std.tasks.Tasks } {
+    let seen = progress.with { mut p => p.reads }
+    while !std.tasks.CancelToken.wait_timeout(token, SILENCE_NS) {
+        let reads = progress.with { mut p => p.reads }
+        if reads == seen { break }
+        seen = reads
+    }
+}
+
+priv fn bad_gateway(client: std.os.Fd, id: str, kind: str) needs { std.sys.Net } {
+    respond(client, 502, "text/plain", "x-upstream-target: $kind\r\n", "Upstream got no answer from the $kind target of $id.\n")
+}
+
+pub fn serve_gateway(client: std.os.Fd, state: std.sync.Mutex<State>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    let rx = std.bytes.Bytes.new()
+    try {
+        let .Some(end) = read_request_head(client, mut rx)? else { return }
+        let head = http.parse_head(rx, end, HEAD_LIMITS)?
+        let host = header_text(rx, head, "host") ?? ""
+        let id = id_in_host(host) ?? ""
+        let .Some(to) = choose(state, id) else {
+            respond(client, 404, "text/plain", "", "No service has this hostname. The dashboard lists every service.\n")
+            return
+        }
+        let kind = to.kind()
+        let target = match move (try dial(to)) {
+            .Ok(fd) => move fd,
+            .Err(_) => {
+                bad_gateway(client, id, kind)
+                return
+            },
+        }
+        defer std.sys.Net.close_quiet(move target)
+        std.sys.Net.send(target, request_for(to, rx, end, head.upgrade)) ?? ()
+        let progress = std.sync.Mutex.new(Progress {})
+        defer { let _ = std.sync.Mutex.into_inner(move progress) }
+        let answered = true
+        scope {
+            let token = std.tasks.scope_token()
+            let upload = fork {
+                if relay_request(client, target) {
+                    // An upgraded protocol may need to see the end. For a plain request, some servers
+                    // take an early end as a client that left, so only the wait below ends it.
+                    if head.upgrade { std.sys.Net.shutdown_write(target) ?? () }
+                    wait_for_silence(token, progress)
+                }
+                token.cancel()
+            }
+            answered = relay_response(target, client, to, host, head.upgrade, progress) ?? true
+            token.cancel()
+            std.tasks.Task.join_ok(move upload)
+        }
+        if !answered { bad_gateway(client, id, kind) }
+        std.sys.Net.shutdown_write(client) ?? ()
+    } catch {
+        http.Rejected { status, .. } => respond(client, status, "text/plain", "", "Upstream cannot read this request.\n"),
+        // The client left, so nobody can read an answer.
+        std.sys.IoError { .. } => return,
+    }
+}

@@ -1,0 +1,79 @@
+namespace upstream
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Status {
+    Stopped
+    Starting
+    Running
+    Stopping
+    Exited
+}
+
+/// Where one instance is in its life. `run` numbers its processes, so an event about an old
+/// process cannot change the state of its replacement.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Slot {
+    pub status: Status = .Stopped
+    pub run: u64 = 0
+    pub start_again: bool = false
+    /// The last run that the supervisor took to spawn. Before that, no process can report an end.
+    pub taken: u64 = 0
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Event {
+    Start
+    Stop
+    Restart
+    Ready { run: u64 }
+    Ended { run: u64 }
+}
+
+priv fn Slot.begin(mut s: Slot) {
+    s.status = .Starting
+    s.run += 1
+    s.start_again = false
+}
+
+/// True until the supervisor takes the current run. Stopping then has no process to wait for.
+pub fn Slot.is_waiting(s: Slot) -> bool { s.status == Status.Starting && s.taken < s.run }
+
+/// Claims the current run. From here its spawn must end in a process or in `Ended`.
+pub fn Slot.take_run(mut s: Slot) { s.taken = s.run }
+
+/// A new run begins only from a state in which the previous process has ended.
+pub fn Slot.apply(mut s: Slot, event: Event) {
+    match event {
+        .Start => match s.status {
+            .Stopped | .Exited => s.begin(),
+            .Stopping => { s.start_again = true },
+            .Starting | .Running => {},
+        },
+        .Stop => if s.is_waiting() { s.status = .Stopped } else { match s.status {
+            .Starting | .Running | .Stopping => {
+                s.status = .Stopping
+                s.start_again = false
+            },
+            .Exited => { s.status = .Stopped },
+            .Stopped => {},
+        } },
+        .Restart => if !s.is_waiting() { match s.status {
+            .Starting | .Running | .Stopping => {
+                s.status = .Stopping
+                s.start_again = true
+            },
+            .Stopped | .Exited => s.begin(),
+        } },
+        .Ready { run } => if run == s.run && s.status == Status.Starting { s.status = .Running },
+        .Ended { run } => if run == s.run {
+            match s.status {
+                .Stopping => if s.start_again { s.begin() } else { s.status = .Stopped },
+                .Starting | .Running => { s.status = .Exited },
+                .Stopped | .Exited => {},
+            }
+        },
+    }
+}
+
+/// Only a process that accepts connections receives requests. Every other state uses dev.
+pub fn Slot.is_local(s: Slot) -> bool { s.status == Status.Running }

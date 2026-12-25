@@ -1,0 +1,244 @@
+namespace upstream
+
+priv const MAX_LINE: u64 = 16_384
+/// How long a process on Linux gets to end by itself before its group is killed.
+priv const STOP_GRACE_NS: u64 = 3_000_000_000
+priv const GROUP_LOOK_NS: u64 = 100_000_000
+
+/// One spawned process. Only the supervisor holds these, so nothing else can start a second one.
+linear struct Proc {
+    id: str
+    run: u64
+    port: u16
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    kill_at: Option<u64>
+    next_look: u64
+}
+
+struct Launch {
+    id: str
+    run: u64
+    command: str
+    cwd: str
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn child_env(port: u16) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        // Windows lists its per-drive working directories under names that start with "=".
+        if key.is_empty() || key.starts_with("=") || key.eq_ignore_ascii_case("PORT") { continue }
+        env.push("$key=$value")
+    }
+    env.push("PORT=$port")
+    env
+}
+
+priv fn spawn(l: Launch) -> Proc needs { std.sys.Net, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let port = free_port()?
+    let cmd = std.sys.shell_command(l.command)
+    std.sys.in_dir(mut cmd, l.cwd)
+    cmd.env = .Some(child_env(port))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+    Proc { id: l.id.clone(), run: l.run, port, child, out: .new(), err: .new(), kill_at: .None, next_look: 0 }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Moves each whole line out of `pending`. `last` also takes a line that has no end yet.
+priv fn take_lines(mut pending: std.bytes.Bytes, last: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < pending.len() {
+        let start = at
+        let end = std.bytes.next_line(pending, mut at)
+        let whole = pending.byte(at - 1) == '\n'
+        if !whole && !last && at - start < MAX_LINE {
+            at = start
+            break
+        }
+        lines.push(std.text.from_utf8_lossy(pending.view_range(start, end)))
+    }
+    pending.consume(at)
+    lines
+}
+
+priv fn read_output(mut p: Proc, state: std.sync.Mutex<State>, last: bool) needs { std.sys.Clock } {
+    for _ in 0..64 {
+        let n = (p.child.read_stdout_within(mut p.out, 0) ?? 0) + (p.child.read_stderr_within(mut p.err, 0) ?? 0)
+        if n == 0 { break }
+    }
+    let out = take_lines(mut p.out, last)
+    let err = take_lines(mut p.err, last)
+    if out.is_empty() && err.is_empty() { return }
+    let now = now_ms()
+    state.with { mut s =>
+        if s.index_of(p.id) is .Some(n) {
+            for line in out { s.instances[n].log("stdout", line, now) }
+            for line in err { s.instances[n].log("stderr", line, now) }
+        }
+    }
+}
+
+priv fn accepts(addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    try {
+        // A free loopback port can take seconds to refuse on Windows, but an open one answers at once.
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 30_000_000 }))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn probe(p: Proc, state: std.sync.Mutex<State>) needs { std.sys.Net } {
+    let v4 = accepts(.localhost(p.port))
+    if !v4 && !accepts(.localhost_v6(p.port)) { return }
+    state.with { mut s =>
+        if s.index_of(p.id) is .Some(n) {
+            s.instances[n].v6 = !v4
+            s.apply(p.id, .Ready(p.run))
+        }
+    }
+}
+
+/// Runs after nothing of the process is left, so a replacement never overlaps with it.
+priv fn finish(move p: Proc, state: std.sync.Mutex<State>, code: Option<u64>) needs { std.sys.Process, std.sys.Clock } {
+    read_output(mut p, state, true)
+    let Proc { id, run, child, .. } = move p
+    std.sys.IoChild.abort(move child)
+    state.with { mut s =>
+        if s.index_of(id) is .Some(n) { s.instances[n].exit_code = code }
+        s.apply(id, .Ended(run))
+        s.drop_retired()
+    }
+}
+
+/// Signals every process of the group that `spawn` made. Signal 0 only asks whether one is left.
+/// The shell sends it, because `std.sys.Process.kill` reaches only one process.
+priv fn signal_group(p: Proc, signal: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.shell_command("kill -$signal -${p.child.pid()}")
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    out.status is .Code(0)
+}
+
+/// Returns true when nothing of a stopping process is worth waiting for any longer.
+priv fn stop_step(mut p: Proc) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if std.os.target() is .Windows { return true }
+    let now = std.sys.Clock.now()
+    if p.kill_at is .None {
+        p.kill_at = .Some(now + STOP_GRACE_NS)
+        return !signal_group(p, "TERM")
+    }
+    if now >= (p.kill_at ?? now) { return true }
+    if now < p.next_look { return false }
+    p.next_look = now + GROUP_LOOK_NS
+    !signal_group(p, "0")
+}
+
+priv fn kill(move p: Proc) needs { std.sys.Process } {
+    let Proc { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn step(move p: Proc, state: std.sync.Mutex<State>) -> Option<Proc> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    read_output(mut p, state, false)
+    let status = state.with { mut s =>
+        if s.index_of(p.id) is .Some(n) { s.instances[n].slot.status } else { Status.Stopping }
+    }
+    // Also reaps the shell. Until then the shell alone would keep its group alive.
+    let exit = p.child.try_wait() ?? .None
+    if status == Status.Stopping {
+        // The shell may end before the processes it started, so its exit does not end the wait.
+        if stop_step(mut p) {
+            finish(move p, state, .None)
+            return .None
+        }
+        return .Some(move p)
+    }
+    if exit is .Some(ended) {
+        let code: Option<u64> = if ended is .Code(c) { .Some(c.to_u64()) } else { .None }
+        finish(move p, state, code)
+        return .None
+    }
+    if status == Status.Starting { probe(p, state) }
+    .Some(move p)
+}
+
+priv fn take_launches(state: std.sync.Mutex<State>) -> Vec<Launch> {
+    state.with { mut s =>
+        let due: Vec<Launch> = []
+        for i in mut s.instances {
+            if i.slot.is_waiting() {
+                i.slot.take_run()
+                due.push(Launch { id: i.id.clone(), run: i.slot.run, command: i.command.clone(), cwd: i.cwd.clone() })
+            }
+        }
+        due
+    }
+}
+
+/// Owns every process until a signal or the control API closes the runtime. Returns once no process
+/// is left. Runs on the main thread, because the environment and signals are not shareable.
+pub fn supervise(state: std.sync.Mutex<State>, watcher: Option<std.sys.SignalWatcher>)
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
+    let procs = Vec.new_linear<Proc>()
+    while true {
+        if watcher is .Some(w) {
+            if (std.sys.Signals.try_recv(w) ?? .None) is .Some(_) { close_all(state) }
+        }
+        for l in take_launches(state) {
+            match move (try spawn(l)) {
+                .Ok(p) => {
+                    state.with { mut s =>
+                        if s.index_of(l.id) is .Some(n) {
+                            s.instances[n].pid = p.child.pid().to_u64()
+                            s.instances[n].port = p.port
+                            s.instances[n].spawned = l.run
+                            s.version += 1
+                        }
+                    }
+                    procs.push_linear(move p)
+                },
+                .Err(e) => {
+                    let now = now_ms()
+                    state.with { mut s =>
+                        if s.index_of(l.id) is .Some(n) {
+                            s.instances[n].log("stderr", "Could not start the command: $e", now)
+                            s.instances[n].spawned = l.run
+                            s.instances[n].exit_code = .None
+                        }
+                        s.apply(l.id, .Ended(l.run))
+                    }
+                },
+            }
+        }
+        let left = procs.len()
+        while left > 0 {
+            left -= 1
+            // The last process fills the gap. It has had its turn already.
+            let p = procs.swap_remove(left) ?? break
+            if step(move p, state) is .Some(q) { procs.push_linear(move q) }
+        }
+        let idle = procs.is_empty_linear()
+        let done = state.with { mut s =>
+            if s.closing && idle { s.closed = true }
+            s.closed
+        }
+        if done { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: if idle { 40_000_000 } else { 15_000_000 } })
+    }
+    std.Vec.drain_with(move procs, { move p => kill(move p) })
+}

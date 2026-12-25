@@ -1,0 +1,282 @@
+namespace upstream
+
+priv const PAGE_HTML: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Upstream</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<aside>
+  <h1>Upstream</h1>
+  <nav id="nav" aria-label="Views"></nav>
+  <form id="add">
+    <label for="path">Add a repository</label>
+    <input id="path" name="path" placeholder="Absolute path" autocomplete="off" spellcheck="false" required>
+    <button type="submit">Add</button>
+  </form>
+  <button id="refresh" type="button">Refresh worktrees</button>
+</aside>
+<main>
+  <header>
+    <h2 id="title">All services</h2>
+    <p id="connection" role="status">Connecting</p>
+  </header>
+  <p id="message" role="alert" hidden></p>
+  <div id="list"></div>
+  <section id="logs" aria-label="Logs" hidden>
+    <header>
+      <h3 id="logs-title"></h3>
+      <button id="logs-close" type="button">Close logs</button>
+    </header>
+    <pre id="lines" tabindex="0"></pre>
+  </section>
+</main>
+</body>
+</html>
+"#
+
+priv const PAGE_CSS: str = r#":root {
+  color-scheme: light dark;
+  --bg: light-dark(#f7f7f5, #131416);
+  --panel: light-dark(#ffffff, #1b1d20);
+  --line: light-dark(#e2e2de, #2c2f34);
+  --text: light-dark(#1d1e20, #ececea);
+  --muted: light-dark(#63666b, #9b9fa6);
+  --accent: light-dark(#0b6b4f, #58d3a6);
+  --dev: light-dark(#8a5300, #efb35c);
+  --error: light-dark(#b3261e, #ff9a90);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; display: grid; grid-template-columns: 250px minmax(0, 1fr); min-height: 100vh;
+  background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif;
+}
+aside {
+  position: sticky; top: 0; height: 100vh; overflow: auto; padding: 20px 14px; border-right: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 14px;
+}
+h1 { font-size: 16px; margin: 0 8px; }
+h2 { font-size: 20px; margin: 0; }
+h3 { font-size: 14px; margin: 0; }
+nav { flex: 1; }
+nav h2 { font-size: 12px; font-weight: 500; color: var(--muted); margin: 16px 8px 4px; }
+nav button { display: block; width: 100%; text-align: left; border-color: transparent; background: none; overflow-wrap: anywhere; }
+nav button[aria-current] { background: var(--panel); border-color: var(--line); font-weight: 600; }
+form { display: grid; gap: 6px; }
+label { font-size: 12px; color: var(--muted); }
+input, button {
+  font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px;
+}
+input { min-width: 0; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--muted); }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+main { padding: 24px 28px; min-width: 0; }
+main > header, #logs > header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+#connection { margin: 0; color: var(--muted); font-size: 12px; }
+#message, .problem { color: var(--error); overflow-wrap: anywhere; }
+.checkout { margin-top: 24px; }
+.checkout h3 span { color: var(--muted); font-weight: 400; margin-left: 8px; }
+.path { color: var(--muted); font-size: 12px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.service {
+  display: grid; grid-template-columns: minmax(0, 1fr) 210px auto; gap: 6px 18px; align-items: center;
+  background: var(--panel); border: 1px solid var(--line); padding: 12px 14px; margin-top: -1px;
+}
+.service:first-of-type { border-radius: 8px 8px 0 0; }
+.service:last-child { border-radius: 0 0 8px 8px; }
+.service:first-of-type:last-child { border-radius: 8px; }
+.name { font-weight: 600; }
+.service a { color: var(--accent); overflow-wrap: anywhere; font-size: 13px; }
+.detail { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.target { font-weight: 600; color: var(--dev); }
+.target.local { color: var(--accent); }
+.actions { display: flex; gap: 6px; }
+#logs {
+  position: sticky; bottom: 16px; margin-top: 28px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px 14px;
+}
+#lines { margin: 8px 0 0; height: 240px; overflow: auto; font: 12px/1.55 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+#lines .stderr { color: var(--error); }
+@media (max-width: 760px) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  main { padding: 18px 14px; }
+  .service { grid-template-columns: minmax(0, 1fr); }
+}
+"#
+
+priv const PAGE_JS: str = r#"'use strict';
+const byId = (id) => document.getElementById(id);
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+const MAX_LINES = 2000;
+let snapshot;
+let view = { kind: 'all', id: '' };
+let logs;
+const busy = new Set();
+
+function say(text) {
+  byId('message').textContent = text;
+  byId('message').hidden = !text;
+}
+
+async function post(path, body) {
+  say('');
+  try {
+    const response = await fetch(path, { method: 'POST', body: body && JSON.stringify(body) });
+    if (response.ok) return true;
+    say((await response.json()).message);
+  } catch {
+    say('Upstream did not answer. Check that it is still running.');
+  }
+  return false;
+}
+
+async function act(id, action) {
+  busy.add(id);
+  render();
+  await post('/api/instances/' + encodeURIComponent(id) + '/' + action);
+  busy.delete(id);
+  render();
+}
+
+function openLogs(instance) {
+  if (logs) logs.close();
+  byId('logs').hidden = false;
+  byId('logs-title').textContent = 'Logs of ' + instance.id;
+  const box = byId('lines');
+  box.replaceChildren();
+  let last = 0;
+  logs = new EventSource('/api/instances/' + encodeURIComponent(instance.id) + '/logs?follow=true');
+  logs.onmessage = (event) => {
+    const line = JSON.parse(event.data);
+    if (line.sequence <= last) return;
+    last = line.sequence;
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+    box.append(el('div', line.stream, line.text || ' '));
+    if (box.childElementCount > MAX_LINES) box.firstElementChild.remove();
+    if (atEnd) box.scrollTop = box.scrollHeight;
+  };
+}
+
+function navButton(label, kind, id) {
+  const button = el('button', '', label);
+  button.type = 'button';
+  button.dataset.key = 'nav ' + kind + ' ' + id;
+  if (view.kind === kind && view.id === id) button.setAttribute('aria-current', 'true');
+  button.onclick = () => { view = { kind, id }; render(); };
+  return button;
+}
+
+function groupLabel(group) {
+  return group.scope === 'global' ? group.name + ' (global)' : group.owner + ' / ' + group.name;
+}
+
+function processText(process) {
+  if (process.status === 'exited') {
+    return process.exitCode === null ? 'exited' : 'exited with code ' + process.exitCode;
+  }
+  return process.pid ? process.status + ', process ' + process.pid + ', port ' + process.port : process.status;
+}
+
+function serviceRow(instance) {
+  const row = el('article', 'service');
+  const about = el('div');
+  about.append(el('div', 'name', instance.service));
+  const link = el('a', '', instance.url);
+  link.href = instance.url;
+  link.target = '_blank';
+  link.rel = 'noreferrer';
+  about.append(link, el('div', 'detail', instance.command));
+
+  const state = el('div');
+  state.append(el('div', 'target ' + instance.target.kind, 'Served by ' + instance.target.kind));
+  state.append(el('div', 'detail', instance.target.url), el('div', 'detail', processText(instance.process)));
+
+  const actions = el('div', 'actions');
+  const active = ['starting', 'running', 'stopping'].includes(instance.process.status);
+  const add = (label, enabled, run) => {
+    const button = el('button', '', label);
+    button.type = 'button';
+    button.disabled = !enabled;
+    button.dataset.key = label + ' ' + instance.id;
+    button.setAttribute('aria-label', label + ' ' + instance.id);
+    button.onclick = run;
+    actions.append(button);
+  };
+  const free = !busy.has(instance.id);
+  add('Start', free && !active, () => act(instance.id, 'start'));
+  add('Stop', free && active, () => act(instance.id, 'stop'));
+  add('Restart', free && active, () => act(instance.id, 'restart'));
+  add('Logs', true, () => openLogs(instance));
+  row.append(about, state, actions);
+  return row;
+}
+
+function render() {
+  if (!snapshot) return;
+  const focused = document.activeElement && document.activeElement.dataset.key;
+  const nav = byId('nav');
+  nav.replaceChildren(navButton('All services', 'all', ''));
+  nav.append(el('h2', '', 'Repositories'));
+  for (const r of snapshot.repositories) nav.append(navButton(r.name, 'repository', r.id));
+  nav.append(el('h2', '', 'Groups'));
+  for (const g of snapshot.groups) nav.append(navButton(groupLabel(g), 'group', g.id));
+
+  const repository = snapshot.repositories.find((r) => view.kind === 'repository' && r.id === view.id);
+  const group = snapshot.groups.find((g) => view.kind === 'group' && g.id === view.id);
+  if (view.kind !== 'all' && !repository && !group) view = { kind: 'all', id: '' };
+  byId('title').textContent = repository ? repository.name : group ? groupLabel(group) : 'All services';
+
+  const list = byId('list');
+  list.replaceChildren();
+  for (const r of snapshot.repositories) {
+    if (repository && r !== repository) continue;
+    if (r.problem) list.append(el('p', 'problem', r.problem));
+    for (const c of r.checkouts) {
+      const instances = snapshot.instances.filter((i) => i.checkoutId === c.id && (!group || i.groupIds.includes(group.id)));
+      if (!instances.length && (group || !c.problem)) continue;
+      const section = el('section', 'checkout');
+      const heading = el('h3', '', r.name + ' / ' + c.name);
+      heading.append(el('span', '', (c.branch || 'detached') + (c.isMain ? ', main checkout' : '')));
+      section.append(heading, el('p', 'path', c.path));
+      if (c.problem) section.append(el('p', 'problem', c.problem));
+      section.append(...instances.map(serviceRow));
+      list.append(section);
+    }
+  }
+  if (!list.childElementCount) list.append(el('p', 'detail', 'No services yet. Add a repository that has an upstream.yaml.'));
+  if (focused) {
+    const again = [...document.querySelectorAll('[data-key]')].find((b) => b.dataset.key === focused);
+    if (again) again.focus();
+  }
+}
+
+byId('add').onsubmit = async (event) => {
+  event.preventDefault();
+  if (await post('/api/repositories', { path: byId('path').value.trim() })) event.target.reset();
+};
+byId('refresh').onclick = () => post('/api/refresh');
+byId('logs-close').onclick = () => {
+  logs.close();
+  byId('logs').hidden = true;
+};
+
+const changes = new EventSource('/api/changes');
+changes.onopen = () => { byId('connection').textContent = 'Live'; };
+changes.onerror = () => { byId('connection').textContent = 'Disconnected. Trying again.'; };
+changes.onmessage = (event) => {
+  snapshot = JSON.parse(event.data);
+  render();
+};
+"#

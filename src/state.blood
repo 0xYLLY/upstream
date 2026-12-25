@@ -1,0 +1,287 @@
+namespace upstream
+
+pub const VERSION: str = "0.1.0"
+pub const PROTOCOL_VERSION: u64 = 1
+priv const MAX_LOG_LINES: u64 = 2000
+priv const LOG_SLACK: u64 = 500
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RuntimeInfo {
+    pub version: str = VERSION
+    pub protocol_version: u64 = PROTOCOL_VERSION
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Checkout {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub branch: Option<str>
+    pub is_main: bool
+    pub problem: Option<str>
+}
+
+@derive(std.Json)
+pub struct Repository {
+    pub id: str
+    pub name: str
+    @std.Json(rename: "namespace")
+    pub space: Option<str>
+    pub path: str
+    pub checkouts: Vec<Checkout>
+    pub problem: Option<str>
+}
+
+@derive(std.Json)
+pub struct Group {
+    pub id: str
+    pub name: str
+    pub scope: str
+    pub owner: Option<str>
+}
+
+@derive(std.Json)
+pub struct TargetView {
+    pub kind: str
+    pub url: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InstanceView {
+    pub id: str
+    pub repository_id: str
+    pub checkout_id: str
+    pub group_ids: Vec<str>
+    pub service: str
+    pub command: str
+    pub fallback: str
+    pub url: str
+    pub target: TargetView
+    pub process: std.json.Value
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub runtime: RuntimeInfo
+    pub repositories: Vec<Repository>
+    pub groups: Vec<Group>
+    pub instances: Vec<InstanceView>
+}
+
+@derive(std.Json)
+pub struct LogLine {
+    /// Increases by one for each line of an instance, across restarts.
+    pub sequence: u64
+    /// Milliseconds since the Unix epoch.
+    pub timestamp: i64
+    pub stream: str
+    pub text: str
+}
+
+pub struct Instance {
+    pub id: str
+    pub repository_id: str
+    pub checkout_id: str
+    pub group_ids: Vec<str>
+    pub service: str
+    pub command: str
+    pub cwd: str
+    pub fallback: str
+    pub slot: Slot = Slot {}
+    /// The last `slot.run` whose process the supervisor has tried to spawn.
+    pub spawned: u64 = 0
+    pub pid: u64 = 0
+    pub port: u16 = 0
+    pub v6: bool = false
+    pub exit_code: Option<u64> = .None
+    pub logs: Vec<LogLine> = []
+    pub next_sequence: u64 = 1
+    /// The configuration no longer has this service. It goes away once its process has ended.
+    pub retired: bool = false
+}
+
+pub struct State {
+    pub repositories: Vec<Repository> = []
+    pub groups: Vec<Group> = []
+    pub instances: Vec<Instance> = []
+    /// Changes whenever a new snapshot would differ.
+    pub version: u64 = 0
+    pub gateway_port: u16 = 0
+    pub closing: bool = false
+    pub closed: bool = false
+}
+
+priv fn Instance.target_url(i: Instance) -> str {
+    if !i.slot.is_local() { return i.fallback.clone() }
+    if i.v6 { "http://[::1]:${i.port}" } else { "http://127.0.0.1:${i.port}" }
+}
+
+priv fn Instance.process(i: Instance) -> std.json.Value {
+    let out = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    let status = match i.slot.status {
+        .Stopped => "stopped",
+        .Starting => "starting",
+        .Running => "running",
+        .Stopping => "stopping",
+        .Exited => "exited",
+    }
+    out.push("status", .Str(status))
+    if i.slot.status is .Starting | .Running {
+        out.push("pid", std.json.Value.from_u64(i.pid))
+        out.push("port", std.json.Value.from_u64(i.port.to_u64()))
+    }
+    if i.slot.status is .Exited {
+        out.push("exitCode", if i.exit_code is .Some(code) { std.json.Value.from_u64(code) } else { .Null })
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn Instance.view(i: Instance, gateway_port: u16) -> InstanceView {
+    InstanceView {
+        id: i.id.clone(),
+        repository_id: i.repository_id.clone(),
+        checkout_id: i.checkout_id.clone(),
+        group_ids: i.group_ids.clone(),
+        service: i.service.clone(),
+        command: i.command.clone(),
+        fallback: i.fallback.clone(),
+        url: "http://${i.id}.localhost:$gateway_port",
+        target: TargetView { kind: if i.slot.is_local() { "local" } else { "dev" }, url: i.target_url() },
+        process: i.process(),
+    }
+}
+
+pub fn State.snapshot(s: State) -> Snapshot {
+    Snapshot {
+        runtime: RuntimeInfo {},
+        repositories: s.repositories.clone(),
+        groups: s.groups.clone(),
+        instances: [i.view(s.gateway_port) for i in s.instances],
+    }
+}
+
+pub fn State.index_of(s: State, id: str) -> Option<u64> {
+    for n in 0..s.instances.len() {
+        if s.instances[n].id == id { return .Some(n) }
+    }
+    .None
+}
+
+pub fn State.apply(mut s: State, id: str, event: Event) {
+    if s.index_of(id) is .Some(n) {
+        s.instances[n].slot.apply(event)
+        s.version += 1
+    }
+}
+
+pub fn Instance.log(mut i: Instance, stream: str, line: str, now_ms: i64) {
+    if i.logs.len() >= MAX_LOG_LINES + LOG_SLACK { i.logs = i.logs.slice(LOG_SLACK, i.logs.len()) }
+    i.logs.push(LogLine { sequence: i.next_sequence, timestamp: now_ms, stream: stream.clone(), text: line.clone() })
+    i.next_sequence += 1
+}
+
+/// Services share a group when their scope, its owner and the group name all match.
+pub fn make_group(repository_id: str, config: Config, name: str) -> Group {
+    match config.scope {
+        .Repo => Group { id: "repo:$repository_id/$name", name: name.clone(), scope: "repo", owner: .Some(config.name.clone()) },
+        .Namespace => {
+            let owner = config.space.clone() ?? ""
+            Group { id: "namespace:$owner/$name", name: name.clone(), scope: "namespace", owner: .Some(owner) }
+        },
+        .Global => Group { id: "global:$name", name: name.clone(), scope: "global", owner: .None },
+    }
+}
+
+priv fn State.put_instance(mut s: State, move next: Instance) {
+    if s.index_of(next.id) is .Some(n) {
+        s.instances[n].group_ids = next.group_ids.clone()
+        s.instances[n].command = next.command.clone()
+        s.instances[n].fallback = next.fallback.clone()
+        s.instances[n].retired = false
+    } else {
+        s.instances.push(move next)
+    }
+}
+
+/// Takes over what Git and the configuration files say now. A checkout whose configuration has a
+/// problem keeps the services it had, so an editing mistake does not stop a running process.
+pub fn State.merge(mut s: State, scan: Scan) {
+    let checkouts: Vec<Checkout> = []
+    let kept: Vec<str> = []
+    for c in scan.checkouts {
+        let problem: Option<str> = .None
+        match c.config {
+            .Err(p) => {
+                problem = .Some(p.message.clone())
+                for i in s.instances {
+                    if i.checkout_id == c.id { kept.push(i.id.clone()) }
+                }
+            },
+            .Ok(config) => {
+                for service in config.services {
+                    let ids: Vec<str> = []
+                    for name in service.groups {
+                        let group = make_group(scan.id, config, name)
+                        ids.push(group.id.clone())
+                        if !s.groups.any({ g => g.id == group.id }) { s.groups.push(move group) }
+                    }
+                    let id = instance_id(service.name, c.name, c.id)
+                    kept.push(id.clone())
+                    s.put_instance(Instance {
+                        id,
+                        repository_id: scan.id.clone(),
+                        checkout_id: c.id.clone(),
+                        group_ids: ids,
+                        service: service.name.clone(),
+                        command: service.command.clone(),
+                        cwd: c.path.clone(),
+                        fallback: service.fallback.clone(),
+                    })
+                }
+            },
+        }
+        checkouts.push(Checkout {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            path: c.path.clone(),
+            branch: c.branch.clone(),
+            is_main: c.is_main,
+            problem,
+        })
+    }
+    for n in 0..s.instances.len() {
+        if s.instances[n].repository_id == scan.id && !kept.contains(s.instances[n].id) {
+            s.instances[n].retired = true
+            s.instances[n].slot.apply(.Stop)
+        }
+    }
+    let repository = Repository {
+        id: scan.id.clone(),
+        name: scan.name.clone(),
+        space: scan.space.clone(),
+        path: scan.path.clone(),
+        checkouts,
+        problem: .None,
+    }
+    if s.repositories.find_index({ r => r.id == scan.id }) is .Some(n) {
+        s.repositories[n] = move repository
+    } else {
+        s.repositories.push(move repository)
+    }
+    s.drop_retired()
+    s.version += 1
+}
+
+pub fn State.drop_retired(mut s: State) {
+    let before = s.instances.len()
+    s.instances.retain({ i => !i.retired || !(i.slot.status is .Stopped | .Exited) })
+    if s.instances.len() != before { s.version += 1 }
+    let used: Vec<str> = []
+    for i in s.instances {
+        for id in i.group_ids { used.push(id.clone()) }
+    }
+    s.groups.retain({ g => used.contains(g.id) })
+}

@@ -1,0 +1,114 @@
+namespace upstream
+
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    Repo
+    Namespace
+    Global
+}
+
+pub struct ServiceConfig {
+    pub name: str
+    pub command: str
+    pub fallback: str
+    pub groups: Vec<str>
+}
+
+pub struct Config {
+    pub name: str
+    pub space: Option<str>
+    pub scope: Scope
+    pub services: Vec<ServiceConfig>
+}
+
+/// Why an `upstream.yaml` or a repository cannot be used, in words for the user.
+@derive(Eq, Show)
+pub struct Problem { pub message: str }
+
+priv fn bad(message: str) -> Problem { Problem { message: "upstream.yaml: $message" } }
+
+priv fn expect_keys(doc: yaml.Doc, node: yaml.NodeId, what: str, allowed: Vec<str>) fails { Problem } {
+    if doc.kind(node) != yaml.NodeKind.Map { fail bad("$what must be a mapping") }
+    let key = doc.first_child(node)
+    while key is .Some(k) {
+        let name = doc.as_str(k) ?? ""
+        if !allowed.contains(name) { fail bad("$what has an unknown key \"$name\"") }
+        let value = doc.next_child(node, k)
+        key = if value is .Some(v) { doc.next_child(node, v) } else { .None }
+    }
+}
+
+priv fn text(doc: yaml.Doc, node: yaml.NodeId, what: str, key: str) -> Option<str> fails { Problem } {
+    let .Some(found) = doc.get(node, key) else { return .None }
+    let value = doc.as_str(found) ?? ""
+    if doc.kind(found) != yaml.NodeKind.Scalar || value.trim().is_empty() {
+        fail bad("$what$key must be text that is not empty")
+    }
+    .Some(value)
+}
+
+priv fn required(doc: yaml.Doc, node: yaml.NodeId, what: str, key: str) -> str fails { Problem } {
+    text(doc, node, what, key)? ?? fail bad("$what$key is missing")
+}
+
+/// The dev URL is an origin, so the request path reaches it unchanged.
+priv fn check_fallback(service: str, fallback: str) fails { Problem } {
+    let url = http.parse_url(fallback) ?? fail bad("services.$service.fallback is not a URL")
+    if url.scheme != http.Scheme.Http {
+        fail bad("services.$service.fallback must use http, because https is not supported yet")
+    }
+    if url.target != "/" { fail bad("services.$service.fallback must not have a path") }
+}
+
+priv fn parse_service(doc: yaml.Doc, node: yaml.NodeId, name: str) -> ServiceConfig fails { Problem } {
+    let what = "services.$name"
+    expect_keys(doc, node, what, ["command", "fallback", "groups"])?
+    let command = required(doc, node, "$what.", "command")?
+    let fallback = required(doc, node, "$what.", "fallback")?
+    check_fallback(name, fallback)?
+    let groups: Vec<str> = []
+    if doc.get(node, "groups") is .Some(list) {
+        if doc.kind(list) != yaml.NodeKind.Seq { fail bad("$what.groups must be a list") }
+        for i in 0..doc.child_count(list) {
+            let .Some(item) = doc.at(list, i) else { break }
+            let group = doc.as_str(item) ?? ""
+            if group.is_empty() { fail bad("$what.groups must contain only names") }
+            if !groups.contains(group) { groups.push(group) }
+        }
+    }
+    ServiceConfig { name: name.clone(), command, fallback, groups }
+}
+
+pub fn parse_config(source: str) -> Config fails { Problem } {
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true, max_input_bytes: 1_048_576 }
+    let doc = try { yaml.parse_with(source, options)? } catch {
+        yaml.Error { line, msg, .. } => fail bad("line $line: $msg"),
+    }
+    let root = doc.root_id() ?? fail bad("the file is empty")
+    expect_keys(doc, root, "the file", ["name", "namespace", "groups", "services"])?
+    let name = required(doc, root, "", "name")?
+    let space = text(doc, root, "", "namespace")?
+
+    let scope = Scope.Repo
+    if doc.get(root, "groups") is .Some(groups) {
+        expect_keys(doc, groups, "groups", ["scope"])?
+        let value = text(doc, groups, "groups.", "scope")? ?? "repo"
+        scope = if value == "repo" { .Repo } else if value == "namespace" { .Namespace } else if value == "global" { .Global } else {
+            fail bad("groups.scope must be repo, namespace or global")
+        }
+    }
+    if scope == Scope.Namespace && space.is_none() { fail bad("groups.scope is namespace, but namespace is missing") }
+
+    let services: Vec<ServiceConfig> = []
+    let list = doc.get(root, "services") ?? fail bad("services is missing")
+    if doc.kind(list) != yaml.NodeKind.Map { fail bad("services must be a mapping") }
+    let key = doc.first_child(list)
+    while key is .Some(k) {
+        let service = doc.as_str(k) ?? ""
+        if service.is_empty() { fail bad("a service has no name") }
+        let .Some(value) = doc.next_child(list, k) else { break }
+        services.push(parse_service(doc, value, service)?)
+        key = doc.next_child(list, value)
+    }
+    Config { name, space, scope, services }
+}

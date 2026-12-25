@@ -1,0 +1,75 @@
+namespace upstream
+
+pub struct Failure { pub message: str }
+
+@derive(std.Json)
+struct ErrorBody { message: str }
+
+priv fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Failure } {
+    match move (try std.sys.Net.connect(.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))) {
+        .Ok(fd) => move fd,
+        .Err(_) => fail Failure { message: "Upstream is not running on port $port. Start it with: upstream ui" },
+    }
+}
+
+/// Sends one request and gives each whole line of a successful body to `take`, until that returns false.
+priv fn request(port: u16, method: str, path: str, body: str, take: str -> bool from { take })
+    needs { std.sys.Net }
+    fails { Failure, std.sys.IoError } {
+    let fd = connect(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let head = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    std.sys.Net.send(fd, std.bytes.of_str(head))?
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    while true {
+        let end = http.scan_head(rx, mut scanned) ?? 0
+        if end > 0 {
+            let status = status_of(rx) ?? 0
+            rx.consume(end)
+            if status >= 300 || status < 200 {
+                while std.sys.Net.recv_upto(fd, mut rx, 65_536)? > 0 {}
+                let reply = std.json.decode<ErrorBody>(std.text.from_utf8_lossy(rx)) ?? ErrorBody { message: "Upstream answered with status $status." }
+                fail Failure { message: reply.message }
+            }
+            break
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { fail Failure { message: "Upstream ended the connection." } }
+    }
+    let open = true
+    while open {
+        let at: u64 = 0
+        while at < rx.len() {
+            let start = at
+            let stop = std.bytes.next_line(rx, mut at)
+            if rx.byte(at - 1) != '\n' {
+                at = start
+                break
+            }
+            if !take(std.text.from_utf8_lossy(rx.view_range(start, stop))) { return }
+        }
+        rx.consume(at)
+        open = std.sys.Net.recv_upto(fd, mut rx, 65_536)? > 0
+    }
+    if rx.len() > 0 { let _ = take(std.text.from_utf8_lossy(rx)) }
+}
+
+pub fn fetch(port: u16, method: str, path: str, body: str) -> str needs { std.sys.Net } fails { Failure, std.sys.IoError } {
+    let text = ""
+    request(port, method, path, body, { line =>
+        text.push(line)
+        true
+    })?
+    text
+}
+
+pub fn print_logs(port: u16, id: str, follow: bool) needs { std.sys.Net, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let path = "/api/instances/$id/logs${if follow { "?follow=true" } else { "" }}"
+    request(port, "GET", path, "", { event =>
+        if !event.starts_with("data: ") { return true }
+        let line = std.json.decode<LogLine>(event[6..]) ?? return true
+        let text = std.bytes.of_str("${line.text}\n")
+        let wrote = if line.stream == "stderr" { try std.sys.Stdio.write_err_bytes(text) } else { try std.sys.Stdio.write_out(text) }
+        wrote.is_ok()
+    })?
+}
