@@ -78,7 +78,22 @@ Add `--json` for machine-readable output from every command except `logs` and `s
 - On Windows, stopping a service ends its processes at once, without a chance to clean up.
 - On Windows, if a command exits before the processes it started, Upstream loses track of them. The service shows as exited, stopping it or Upstream leaves them running, and starting it again adds a second copy. End them yourself, for example in Task Manager.
 - Another program can take a service's port in the moment before the service opens it. Upstream would then send requests to that program.
-- There is no single executable yet. The build needs Node.js.
+
+## Build a single executable
+
+This step needs an official Node.js download, version 26.9 or later. CI uses 26.15.1. Everything else also works with Node.js 24.
+
+```sh
+pnpm run package
+```
+
+It writes `packages/cli/dist/upstream`, or `upstream.exe` on Windows. The file contains Node.js and the dashboard, so you can copy it anywhere and run it without installing Node.js. It still needs Git.
+
+- It runs only on the operating system and processor type that built it.
+- It is about 100 MB, because it contains Node.js.
+- It is not signed, so Windows may warn before running a downloaded copy.
+- If you give it to anyone else, include `packages/cli/LICENSE` and, from `packages/cli/dist`, `THIRD-PARTY-NOTICES.md` and `NODE-LICENSE`. The archives that CI builds contain all three.
+- It uses Node.js features that are still in development, so test it again after you change the Node.js version.
 
 ## Work on the dashboard
 

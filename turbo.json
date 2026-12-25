@@ -10,11 +10,18 @@
 			"dependsOn": ["^build"],
 			"outputs": ["dist/**"]
 		},
+		"package": {
+			"dependsOn": ["build"],
+			"cache": false
+		},
 		"typecheck": {
 			"dependsOn": ["transit"]
 		},
 		"test": {
 			"dependsOn": ["transit"]
+		},
+		"@upstreamhq/cli#test": {
+			"dependsOn": ["transit", "build"]
 		},
 		"@upstreamhq/compat.suite#test": {
 			"dependsOn": ["^build"],

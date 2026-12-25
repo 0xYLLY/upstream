@@ -33,3 +33,50 @@ jobs:
             - run: pnpm run check
             - name: Check that the build left no changes
               run: git diff --exit-code
+
+    package:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, windows-latest]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 15
+        env:
+            TURBO_TELEMETRY_DISABLED: "1"
+        steps:
+            - uses: actions/checkout@v7
+            - uses: pnpm/action-setup@v6
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 26.15.1
+                  cache: pnpm
+            - run: pnpm install --frozen-lockfile
+            - run: pnpm run package
+            - name: Check the npm package after the standalone build
+              run: pnpm --filter @upstreamhq/cli run test npm-package
+            - name: Pack the executable and test it outside the checkout
+              shell: bash
+              env:
+                  EXECUTABLE: upstream${{ runner.os == 'Windows' && '.exe' || '' }}
+              run: |
+                  # An artifact does not keep the execute permission. A tar file does.
+                  # On Windows, tar cannot read RUNNER_TEMP, so only the shell uses that path.
+                  tar -czf - -C packages/cli LICENSE \
+                      -C dist "$EXECUTABLE" THIRD-PARTY-NOTICES.md NODE-LICENSE \
+                      > "$RUNNER_TEMP/upstream.tar.gz"
+                  mkdir "$RUNNER_TEMP/upstream"
+                  (cd "$RUNNER_TEMP/upstream" && tar -xzf -) < "$RUNNER_TEMP/upstream.tar.gz"
+                  grep -q '^MIT License' "$RUNNER_TEMP/upstream/LICENSE"
+                  grep -q '^Node.js is licensed' "$RUNNER_TEMP/upstream/NODE-LICENSE"
+                  grep -q '^## effect@' "$RUNNER_TEMP/upstream/THIRD-PARTY-NOTICES.md"
+                  grep -q '^## react@' "$RUNNER_TEMP/upstream/THIRD-PARTY-NOTICES.md"
+                  UPSTREAM_EXECUTABLE="$RUNNER_TEMP/upstream/$EXECUTABLE" \
+                      pnpm --filter @upstreamhq/compat.suite run test
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: upstream-${{ matrix.os }}
+                  path: ${{ runner.temp }}/upstream.tar.gz
+                  if-no-files-found: error
+                  retention-days: 14
+            - name: Check that the build left no changes
+              run: git diff --exit-code
