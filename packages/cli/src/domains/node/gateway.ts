@@ -3,14 +3,22 @@ import type { IncomingMessage } from "node:http";
 import type { Socket } from "node:net";
 
 import { Effect, Layer, Option } from "effect";
-import { HttpServerError } from "effect/http";
 import { createProxyServer } from "httpxy";
 import type { ProxyServerOptions } from "httpxy";
 
 import type { RouteTarget } from "@upstreamhq/contracts";
 import { Gateway, RouteTable, TARGET_HEADER } from "../../features/routing";
+import { listen } from "./listen";
+import { createPortlessServer } from "./portless";
 
 type Options = { port: number };
+
+const FORWARDED_HEADERS = [
+	"x-forwarded-for",
+	"x-forwarded-host",
+	"x-forwarded-port",
+	"x-forwarded-proto",
+];
 
 const hostnameOf = (request: IncomingMessage) =>
 	(request.headers.host ?? "").replace(/:\d+$/, "").toLowerCase();
@@ -33,7 +41,6 @@ const proxyOptionsFor = (target: RouteTarget): ProxyServerOptions =>
 				target: toProxyTarget(target.url),
 				// A pooled connection could belong to a process that has since been replaced.
 				agent: false,
-				xfwd: true,
 			}
 		: {
 				target: toProxyTarget(target.url),
@@ -65,8 +72,15 @@ export const layerGateway = ({ port }: Options) =>
 		Gateway,
 		Effect.gen(function* () {
 			const routes = yield* RouteTable;
-			const findTarget = (request: IncomingMessage) =>
-				Option.getOrUndefined(Effect.runSync(routes.lookup(hostnameOf(request))));
+			const routeRequest = (request: IncomingMessage) => {
+				const target = Option.getOrUndefined(
+					Effect.runSync(routes.lookup(hostnameOf(request))),
+				);
+				// Portless adds these. A dev target could build its links from the local hostname.
+				if (target?.kind === "dev")
+					for (const name of FORWARDED_HEADERS) delete request.headers[name];
+				return target;
+			};
 
 			const proxy = createProxyServer();
 			const fallbacks = new WeakMap<IncomingMessage, string>();
@@ -78,8 +92,8 @@ export const layerGateway = ({ port }: Options) =>
 				if (fallback !== undefined && location !== undefined && host !== undefined)
 					response.headers.location = rewriteLocation(location, fallback, host);
 				delete response.headers[TARGET_HEADER];
-				// This header describes the connection to the target, not the one to the client.
-				delete response.headers.connection;
+				// httpxy would send "keep-alive" instead.
+				response.headers.connection = "close";
 			});
 			proxy.on("proxyReqWs", (outgoing, _request, client) => {
 				// httpxy leaves the target connection open when the client closes without an error.
@@ -91,15 +105,12 @@ export const layerGateway = ({ port }: Options) =>
 
 			// An upload can take longer than Node's default limit of five minutes.
 			const server = createServer({ requestTimeout: 0, headersTimeout: 60_000 });
-			const sockets = new Set<Socket>();
-			server.on("connection", (socket) => {
-				sockets.add(socket);
-				socket.once("close", () => sockets.delete(socket));
-			});
 
 			// Each request picks its target once. A failure is reported, never sent elsewhere.
 			server.on("request", (request, response) => {
-				const target = findTarget(request);
+				// Portless repeats a GET when a connection that it reuses is reset.
+				response.setHeader("connection", "close");
+				const target = routeRequest(request);
 				if (target === undefined) {
 					response.writeHead(404, { "content-type": "text/plain" });
 					response.end("No service has this hostname.\n");
@@ -119,7 +130,7 @@ export const layerGateway = ({ port }: Options) =>
 			server.on("upgrade", (request, socket: Socket, head) => {
 				// Node removes its own listener before this event. An unhandled error ends the runtime.
 				socket.on("error", () => socket.destroy());
-				const target = findTarget(request);
+				const target = routeRequest(request);
 				if (target === undefined) {
 					socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
 					return;
@@ -129,21 +140,16 @@ export const layerGateway = ({ port }: Options) =>
 					.catch(() => socket.destroy());
 			});
 
-			yield* Effect.acquireRelease(
-				Effect.callback<void, HttpServerError.ServeError>((resume) => {
-					server.once("error", (cause) =>
-						resume(Effect.fail(new HttpServerError.ServeError({ cause }))),
-					);
-					server.listen(port, "127.0.0.1", () => resume(Effect.void));
+			// Portless reaches loopback ports only, so this server connects to the dev targets.
+			const targetPort = yield* listen(server, 0);
+			const boundPort = yield* listen(
+				createPortlessServer({
+					port,
+					targetPort,
+					getHostnames: () => Effect.runSync(routes.hostnames),
 				}),
-				() =>
-					Effect.callback<void>((resume) => {
-						server.close(() => resume(Effect.void));
-						for (const socket of sockets) socket.destroy();
-					}),
+				port,
 			);
-			const address = server.address();
-			const boundPort = typeof address === "object" && address !== null ? address.port : port;
 
 			return Gateway.of({
 				hostnameOf: (instanceId) => `${instanceId}.localhost`,

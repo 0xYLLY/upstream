@@ -51,6 +51,8 @@ The command must keep running for as long as the service does. Upstream does not
 
 Upstream sends each request to one target. If the local process fails, the client gets the error and the request is not sent to the dev environment. The `x-upstream-target` response header is `local` or `dev`.
 
+[Portless](https://portless.sh) serves the service URLs. It is built into Upstream, so you do not install or configure it. Upstream uses only its proxy: it listens on `127.0.0.1` over HTTP, and does not change certificates, the hosts file or an existing Portless setup. Portless adds `x-portless: 1` to HTTP responses. The dashboard and the control API do not pass through it.
+
 After you add a worktree or change `upstream.yaml`, press Refresh or run `upstream refresh`. A running process keeps its old command until you restart it.
 
 ## Use the command line
@@ -72,6 +74,8 @@ Add `--json` for machine-readable output from every command except `logs` and `s
 
 - Browsers and curl resolve `*.localhost` themselves. Other clients may need to connect to `127.0.0.1` and send the service's hostname in the `Host` header.
 - Only the same computer can connect. Websites cannot use the control API, but other users of the computer can.
+- Portless sets time limits that you cannot change. It ends a request with status 408 when an upload pauses for 15 seconds, and with 504 when the service takes more than 120 seconds to begin its response, for example at a breakpoint. It also cuts off a response that sends nothing for 120 seconds, or that the client stops reading for 30 seconds, unless it is an event stream or another streaming type.
+- All services together can have 48 HTTP requests in progress. More requests wait, and fail with status 503 after 30 seconds. Event streams and WebSockets do not count.
 - If something kills `upstream ui` without letting it exit, the processes it started keep running.
 - On Windows, stopping a service ends its processes at once, without a chance to clean up.
 - On Windows, if a command exits before the processes it started, Upstream loses track of them. The service shows as exited, stopping it or Upstream leaves them running, and starting it again adds a second copy. End them yourself, for example in Task Manager.
@@ -85,7 +89,7 @@ This step needs Node.js 26.9 or later. Everything else also works with Node.js 2
 pnpm run package
 ```
 
-It writes `packages/cli/dist/upstream`, or `upstream.exe` on Windows. The file contains Node.js and the dashboard, so you can copy it anywhere and run it without installing Node.js. It still needs Git.
+It writes `packages/cli/dist/upstream`, or `upstream.exe` on Windows. The file contains Node.js, Portless and the dashboard, so you can copy it anywhere and run it without installing them. It still needs Git.
 
 - It runs only on the operating system and processor type that built it.
 - It is about 100 MB, because it contains Node.js.
@@ -111,7 +115,7 @@ This checks formatting and lint, then builds, typechecks, tests and verifies the
 
 ## Test another executable
 
-The acceptance tests only use the command line, the control API and the service URLs, so they can test any implementation of `upstream`. Set `UPSTREAM_EXECUTABLE` to an absolute path:
+The acceptance tests only use the command line, the control API and the service URLs, so they can test any implementation of `upstream`. The exception is `portless.test.ts`, which also checks that Portless serves the URLs. Set `UPSTREAM_EXECUTABLE` to an absolute path:
 
 ```sh
 UPSTREAM_EXECUTABLE=/path/to/upstream pnpm --filter @upstreamhq/compat.suite run test
