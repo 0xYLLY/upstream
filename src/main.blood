@@ -100,12 +100,12 @@ priv fn run_ui(o: Options)
     std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
     scope {
         let token = std.tasks.scope_token()
-        let controls = fork { 
+        let controls = fork {
             std.tasks.for_n_unordered(CONTROL_WORKERS, CONTROL_WORKERS, { _ =>
                 accept_loop(control, control_door, { client => serve_control(client, port, state, turn) })
             })
          }
-        let gateways = fork { 
+        let gateways = fork {
             std.tasks.for_n_unordered(GATEWAY_WORKERS, GATEWAY_WORKERS, { _ =>
                 accept_loop(gateway, gateway_door, { client => serve_gateway(client, state) })
             })
