@@ -47,6 +47,8 @@ It keeps nothing on disk, so name your repositories each time you start it.
 
 The command must listen on the port in the `PORT` environment variable, on `127.0.0.1` or `::1`. Requests move to the process once that port accepts connections.
 
+The command must keep running for as long as the service does. Upstream does not support commands that start the service in the background and exit, such as `start /b node server.mjs`.
+
 Upstream sends each request to one target. If the local process fails, the client gets the error and the request is not sent to the dev environment. The `x-upstream-target` response header is `local` or `dev`.
 
 After you add a worktree or change `upstream.yaml`, press Refresh or run `upstream refresh`. A running process keeps its old command until you restart it.
@@ -72,6 +74,8 @@ Add `--json` for machine-readable output from every command except `logs` and `s
 - Only the same computer can connect. Websites cannot use the control API, but other users of the computer can.
 - If something kills `upstream ui` without letting it exit, the processes it started keep running.
 - On Windows, stopping a service ends its processes at once, without a chance to clean up.
+- On Windows, if a command exits before the processes it started, Upstream loses track of them. The service shows as exited, stopping it or Upstream leaves them running, and starting it again adds a second copy. End them yourself, for example in Task Manager.
+- Another program can take a service's port in the moment before the service opens it. Upstream would then send requests to that program.
 - There is no single executable yet. The build needs Node.js.
 
 ## Work on the dashboard

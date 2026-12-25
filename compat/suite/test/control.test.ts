@@ -17,7 +17,7 @@ const decodeInstance = Schema.decodeUnknownEffect(Schema.fromJsonString(Instance
 layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 	it.effect("lists repositories, worktrees and shared groups with stable ids", () =>
 		Effect.gen(function* () {
-			const { url } = yield* startDevServer;
+			const { url } = yield* startDevServer();
 			const { shop, shopFeature, billing } = yield* createWorkspace(url);
 
 			// Any worktree leads to the whole repository.
@@ -61,7 +61,7 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 
 	it.effect("streams both outputs and keeps them after a stop", () =>
 		Effect.gen(function* () {
-			const { url } = yield* startDevServer;
+			const { url } = yield* startDevServer();
 			const { shop } = yield* createWorkspace(url);
 			const runtime = yield* startRuntime([shop]);
 			const { instances, runtime: control } = runtime.client;
@@ -97,7 +97,7 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 
 	it.effect("controls the runtime from the command line", () =>
 		Effect.gen(function* () {
-			const { url } = yield* startDevServer;
+			const { url } = yield* startDevServer();
 			const { shop } = yield* createWorkspace(url);
 			const runtime = yield* startRuntime([]);
 			const run = Effect.fnUntraced(function* (...args: string[]) {
@@ -136,7 +136,7 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 		Effect.gen(function* () {
 			const fs = yield* FileSystem.FileSystem;
 			const path = yield* Path.Path;
-			const { url } = yield* startDevServer;
+			const { url } = yield* startDevServer();
 			const { shop } = yield* createWorkspace(url);
 			const runtime = yield* startRuntime([shop]);
 			const { instances, runtime: control } = runtime.client;
@@ -157,7 +157,7 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 
 	it.effect("serves the dashboard and refuses requests from websites", () =>
 		Effect.gen(function* () {
-			const { url } = yield* startDevServer;
+			const { url } = yield* startDevServer();
 			const { shop } = yield* createWorkspace(url);
 			const runtime = yield* startRuntime([shop]);
 			const { id } = findInstance(yield* runtime.client.runtime.snapshot(), "shop");

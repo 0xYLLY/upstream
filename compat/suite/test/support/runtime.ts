@@ -1,5 +1,7 @@
 import { request } from "node:http";
 import type { IncomingHttpHeaders, RequestOptions } from "node:http";
+import { connect } from "node:net";
+import type { Duplex } from "node:stream";
 
 import { Effect, Option, Schedule, Schema, Stream } from "effect";
 import { HttpApiClient } from "effect/http-api";
@@ -106,29 +108,51 @@ export const fetchText = (url: string, path = "/", options: RequestOptions = {})
 		return Effect.sync(() => outgoing.destroy());
 	});
 
+const upgradeHeaders = (url: string) => ({
+	host: new URL(url).host,
+	connection: "Upgrade",
+	upgrade: "websocket",
+	"sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+	"sec-websocket-version": "13",
+});
+
 /** Opens a WebSocket upgrade and resolves to the first bytes that the server sends on it. */
-export const upgradeAndRead = (url: string) =>
-	Effect.callback<string>((resume) => {
-		const outgoing = request({
-			...connectionOptions(url),
-			headers: {
-				host: new URL(url).host,
-				connection: "Upgrade",
-				upgrade: "websocket",
-				"sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
-				"sec-websocket-version": "13",
-			},
-		});
-		outgoing.on("upgrade", (_response, socket, head) => {
-			const finish = (chunk: Buffer) => {
-				socket.destroy();
-				resume(Effect.succeed(chunk.toString()));
-			};
-			if (head.length > 0) finish(head);
-			else socket.once("data", finish);
-		});
-		outgoing.on("error", (error) => resume(Effect.die(error)));
-		outgoing.end();
+export const openUpgrade = (url: string, path = "/") =>
+	Effect.acquireRelease(
+		Effect.callback<{ socket: Duplex; firstBytes: string }>((resume) => {
+			const outgoing = request({
+				...connectionOptions(url),
+				path,
+				headers: upgradeHeaders(url),
+			});
+			outgoing.on("upgrade", (_response, socket, head) => {
+				socket.on("error", () => socket.destroy());
+				const finish = (chunk: Buffer) =>
+					resume(Effect.succeed({ socket, firstBytes: chunk.toString() }));
+				if (head.length > 0) finish(head);
+				else socket.once("data", finish);
+			});
+			outgoing.on("error", (error) => resume(Effect.die(error)));
+			outgoing.end();
+			return Effect.sync(() => outgoing.destroy());
+		}),
+		({ socket }) => Effect.sync(() => socket.destroy()),
+		{ interruptible: true },
+	);
+
+/** Sends an upgrade request and resets the connection as soon as the answer arrives. */
+export const resetUpgrade = (url: string) =>
+	Effect.callback<void>((resume) => {
+		const { port } = new URL(url);
+		const headers = Object.entries(upgradeHeaders(url)).map(
+			([key, value]) => `${key}: ${value}`,
+		);
+		const socket = connect({ host: "127.0.0.1", port: Number(port) });
+		socket.on("error", () => socket.destroy());
+		socket.once("close", () => resume(Effect.void));
+		socket.once("data", () => socket.resetAndDestroy());
+		socket.write(["GET / HTTP/1.1", ...headers, "", ""].join("\r\n"));
+		return Effect.sync(() => socket.destroy());
 	});
 
 const ServiceReplySchema = Schema.fromJsonString(

@@ -38,11 +38,22 @@ const proxyOptionsFor = (target: RouteTarget): ProxyServerOptions =>
 		: {
 				target: toProxyTarget(target.url),
 				changeOrigin: true,
-				// Keep redirects and cookies on the instance's hostname.
-				autoRewrite: true,
-				protocolRewrite: "http",
+				// Keep cookies on the instance's hostname.
 				cookieDomainRewrite: "",
 			};
+
+/** Keeps a redirect within the dev target on the instance's hostname. */
+const rewriteLocation = (location: string, fallback: string, host: string) => {
+	const { host: fallbackHost, protocol } = new URL(fallback);
+	// A relative location does not parse here. It needs no change, because it names no host.
+	const url = URL.parse(location.startsWith("//") ? `${protocol}${location}` : location);
+	if (url === null || url.host !== fallbackHost) return location;
+	url.protocol = "http:";
+	// Setting a host without a port would keep the old port.
+	url.port = "";
+	url.host = host;
+	return url.href;
+};
 
 const describeFailure = (target: RouteTarget) =>
 	target.kind === "local"
@@ -58,10 +69,24 @@ export const layerGateway = ({ port }: Options) =>
 				Option.getOrUndefined(Effect.runSync(routes.lookup(hostnameOf(request))));
 
 			const proxy = createProxyServer();
-			proxy.on("proxyRes", (response) => {
+			const fallbacks = new WeakMap<IncomingMessage, string>();
+			// An error thrown in this listener would end the runtime.
+			proxy.on("proxyRes", (response, request) => {
+				const fallback = fallbacks.get(request);
+				const { location } = response.headers;
+				const { host } = request.headers;
+				if (fallback !== undefined && location !== undefined && host !== undefined)
+					response.headers.location = rewriteLocation(location, fallback, host);
 				delete response.headers[TARGET_HEADER];
 				// This header describes the connection to the target, not the one to the client.
 				delete response.headers.connection;
+			});
+			proxy.on("proxyReqWs", (outgoing, _request, client) => {
+				// httpxy leaves the target connection open when the client closes without an error.
+				client.once("close", () => outgoing.destroy());
+				outgoing.once("upgrade", (_response, target) => {
+					client.once("close", () => target.destroy());
+				});
 			});
 
 			// An upload can take longer than Node's default limit of five minutes.
@@ -81,6 +106,7 @@ export const layerGateway = ({ port }: Options) =>
 					return;
 				}
 				response.setHeader(TARGET_HEADER, target.kind);
+				if (target.kind === "dev") fallbacks.set(request, target.url);
 				proxy.web(request, response, proxyOptionsFor(target)).catch(() => {
 					if (response.headersSent) {
 						response.destroy();
@@ -91,6 +117,8 @@ export const layerGateway = ({ port }: Options) =>
 				});
 			});
 			server.on("upgrade", (request, socket: Socket, head) => {
+				// Node removes its own listener before this event. An unhandled error ends the runtime.
+				socket.on("error", () => socket.destroy());
 				const target = findTarget(request);
 				if (target === undefined) {
 					socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");

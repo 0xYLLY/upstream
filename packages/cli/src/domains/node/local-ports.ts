@@ -29,25 +29,36 @@ const accepts = (host: string, port: number) =>
 		return Effect.sync(() => socket.destroy());
 	});
 
-export const layerLocalPorts = Layer.sync(LocalPorts, () => {
+const probe = (port: number) =>
+	Effect.forEach(
+		LOOPBACK_ADDRESSES,
+		(address) =>
+			accepts(address, port).pipe(
+				Effect.map((isOpen) => (isOpen ? Option.some(address) : Option.none())),
+			),
+		{ concurrency: "unbounded" },
+	).pipe(Effect.map(Option.firstSomeOf));
+
+export const makeLocalPorts = (candidate: Effect.Effect<number, PortError>) => {
 	const reserved = new Set<number>();
+
+	/** Takes the next candidate, unless something else already uses it. */
+	const tryReserve = Effect.gen(function* () {
+		const port = yield* candidate;
+		// A listener on the other loopback address would pass for the service.
+		const listener = yield* probe(port);
+		if (Option.isSome(listener) || reserved.has(port)) return Option.none();
+		reserved.add(port);
+		return Option.some(port);
+	});
 
 	return LocalPorts.of({
 		reserve: Effect.acquireRelease(
-			findFreePort.pipe(
-				Effect.repeat({ until: (port) => !reserved.has(port) }),
-				Effect.tap((port) => Effect.sync(() => reserved.add(port))),
-			),
+			tryReserve.pipe(Effect.repeat({ until: Option.isSome }), Effect.map(Option.getOrThrow)),
 			(port) => Effect.sync(() => reserved.delete(port)),
 		),
-		probe: (port) =>
-			Effect.forEach(
-				LOOPBACK_ADDRESSES,
-				(address) =>
-					accepts(address, port).pipe(
-						Effect.map((isOpen) => (isOpen ? Option.some(address) : Option.none())),
-					),
-				{ concurrency: "unbounded" },
-			).pipe(Effect.map(Option.firstSomeOf)),
+		probe,
 	});
-});
+};
+
+export const layerLocalPorts = Layer.sync(LocalPorts, () => makeLocalPorts(findFreePort));
