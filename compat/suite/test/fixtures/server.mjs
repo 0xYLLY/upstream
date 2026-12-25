@@ -10,15 +10,17 @@ console.error(`warning from ${marker}`);
 // Lets a test decide when the port opens.
 while (existsSync("hold")) await sleep(25);
 
-const server = createServer((request, response) => {
+const server = createServer(async (request, response) => {
 	console.log(`${request.method} ${request.url}`);
 	if (request.url === "/crash") process.exit(3);
 	if (request.url === "/drop") {
 		request.socket.destroy();
 		return;
 	}
+	let body = "";
+	for await (const chunk of request) body += chunk;
 	response.writeHead(request.url === "/fail" ? 500 : 200, { "content-type": "application/json" });
-	response.end(JSON.stringify({ marker, pid: process.pid, host: request.headers.host }));
+	response.end(JSON.stringify({ marker, pid: process.pid, headers: request.headers, body }));
 });
 
 server.on("upgrade", (_request, socket) => {

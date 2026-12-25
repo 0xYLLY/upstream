@@ -5,18 +5,26 @@ import { Effect } from "effect";
 
 /**
  * Stands in for the shared development environment and records what reaches it.
- * It redirects to the `redirect` query parameter, leaves accepted WebSocket connections open, and never answers an upgrade of `/silent`.
+ * It redirects to the `redirect` query parameter, answers with the bytes in `raw`, leaves accepted WebSocket connections open, and never answers an upgrade of `/silent`.
  */
 export const startDevServer = Effect.fnUntraced(function* (hostname = "127.0.0.1") {
 	const requests: string[] = [];
 	const sockets = new Set<Socket>();
 	let host = "";
 
-	const server = createServer((request, response) => {
+	const server = createServer(async (request, response) => {
 		requests.push(`${request.method} ${request.url}`);
-		const location = new URL(request.url ?? "/", `http://${host}`).searchParams.get("redirect");
+		const { searchParams } = new URL(request.url ?? "/", `http://${host}`);
+		const raw = searchParams.get("raw");
+		if (raw !== null) {
+			request.socket.end(raw, "latin1");
+			return;
+		}
+		let body = "";
+		for await (const chunk of request) body += String(chunk);
+		const location = searchParams.get("redirect");
 		if (location !== null) response.writeHead(302, { location });
-		response.end(JSON.stringify({ marker: "dev", host: request.headers.host }));
+		response.end(JSON.stringify({ marker: "dev", headers: request.headers, body }));
 	});
 	server.on("connection", (socket) => {
 		sockets.add(socket);

@@ -5,6 +5,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { startDevServer } from "./support/dev-server";
 import {
+	decodeEcho,
 	decodeServiceReply,
 	fetchText,
 	findInstance,
@@ -197,6 +198,76 @@ layer(TestLayer, { excludeTestServices: true })("routing", (it) => {
 				yield* fetchText(url, location);
 				assert.strictEqual(dev.requests.at(-1), "GET /dev/account?a=1");
 			}
+		}),
+	);
+
+	it.effect("serves requests that offer an upgrade to HTTP/2 as HTTP/1.1", () =>
+		Effect.gen(function* () {
+			const { runtime, snapshot } = yield* setup();
+			const shop = findInstance(snapshot, "shop");
+			const billing = findInstance(snapshot, "billing");
+			yield* runtime.client.instances.start({ params: { id: shop.id } });
+			yield* waitForStatus(runtime, shop.id, "running");
+
+			const headers = {
+				connection: "Upgrade, HTTP2-Settings",
+				upgrade: "h2c",
+				"http2-settings": "AAMAAABkAAQAAP__",
+				"x-kept": "yes",
+			};
+			for (const [url, target] of [
+				[shop.url, "local"],
+				[billing.url, "dev"],
+			] as const) {
+				yield* fetchText(url, "/offer", { headers });
+				const reply = yield* fetchText(url, "/offer", {
+					method: "POST",
+					headers,
+					body: "hello",
+				});
+				assert.strictEqual(reply.status, 200);
+				assert.strictEqual(reply.headers[TARGET_HEADER], target);
+				const received = yield* decodeEcho(reply);
+				assert.strictEqual(received.body, "hello");
+				assert.strictEqual(received.headers["x-kept"], "yes");
+				assert.notProperty(received.headers, "upgrade");
+				assert.notProperty(received.headers, "http2-settings");
+				assert.notMatch(received.headers["connection"] ?? "", /upgrade|http2/i);
+			}
+			assert.strictEqual((yield* openUpgrade(shop.url)).firstBytes, "shop");
+			assert.strictEqual((yield* openUpgrade(billing.url)).firstBytes, "dev");
+		}),
+	);
+
+	it.effect("keeps running when a target sends an invalid response", () =>
+		Effect.gen(function* () {
+			const { runtime, snapshot } = yield* setup();
+			const shop = findInstance(snapshot, "shop");
+			const billing = findInstance(snapshot, "billing");
+			yield* runtime.client.instances.start({ params: { id: shop.id } });
+			yield* waitForStatus(runtime, shop.id, "running");
+
+			const replies = [
+				{ head: "099 Odd\r\nContent-Length: 2", status: 502 },
+				{ head: "101 Switching Protocols\r\nContent-Length: 2", status: 502 },
+				{
+					head: "101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c",
+					status: 502,
+				},
+				{ head: "200 O\u0001K\r\nContent-Length: 2", status: 200 },
+				{ head: "200 OK\r\nTrailer: x-checksum\r\nContent-Length: 2", status: 200 },
+			];
+			for (const { head, status } of replies) {
+				const raw = encodeURIComponent(`HTTP/1.1 ${head}\r\n\r\nok`);
+				const reply = yield* fetchText(billing.url, `/?raw=${raw}`).pipe(
+					Effect.timeout("5 seconds"),
+				);
+				assert.strictEqual(reply.status, status, head);
+				assert.strictEqual(reply.headers[TARGET_HEADER], "dev");
+			}
+
+			yield* runtime.client.runtime.snapshot();
+			assert.strictEqual((yield* fetchText(shop.url)).headers[TARGET_HEADER], "local");
 		}),
 	);
 
