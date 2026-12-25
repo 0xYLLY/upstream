@@ -83,7 +83,11 @@ const connectionOptions = (url: string): RequestOptions => {
 	return { host: "127.0.0.1", port, headers: { host }, agent: false };
 };
 
-export const fetchText = (url: string, path = "/", options: RequestOptions = {}) =>
+export const fetchText = (
+	url: string,
+	path = "/",
+	options: RequestOptions & { body?: string } = {},
+) =>
 	Effect.callback<HttpResult>((resume) => {
 		const defaults = connectionOptions(url);
 		const outgoing = request(
@@ -104,7 +108,7 @@ export const fetchText = (url: string, path = "/", options: RequestOptions = {})
 			},
 		);
 		outgoing.on("error", (error) => resume(Effect.die(error)));
-		outgoing.end();
+		outgoing.end(options.body);
 		return Effect.sync(() => outgoing.destroy());
 	});
 
@@ -158,6 +162,16 @@ export const resetUpgrade = (url: string) =>
 const ServiceReplySchema = Schema.fromJsonString(
 	Schema.Struct({ marker: Schema.String, pid: Schema.Int }),
 );
+
+const EchoSchema = Schema.fromJsonString(
+	Schema.Struct({
+		headers: Schema.Record(Schema.String, Schema.String),
+		body: Schema.String,
+	}),
+);
+
+/** Decodes what the fixture server or the dev server received. */
+export const decodeEcho = ({ body }: HttpResult) => Schema.decodeUnknownEffect(EchoSchema)(body);
 
 /** Decodes the reply of the fixture server. */
 export const decodeServiceReply = ({ body }: HttpResult) =>

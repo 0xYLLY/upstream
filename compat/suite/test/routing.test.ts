@@ -5,6 +5,7 @@ import { FetchHttpClient } from "effect/http";
 
 import { startDevServer } from "./support/dev-server";
 import {
+	decodeEcho,
 	decodeServiceReply,
 	fetchText,
 	findInstance,
@@ -20,12 +21,21 @@ const TARGET_HEADER = "x-upstream-target";
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer);
 
-const setup = Effect.fnUntraced(function* (devHostname?: string) {
+const setup = Effect.fnUntraced(function* (
+	options: { devHostname?: string; devPath?: string } = {},
+) {
+	const { devHostname, devPath = "" } = options;
 	const dev = yield* startDevServer(devHostname);
-	const workspace = yield* createWorkspace(dev.url);
+	const workspace = yield* createWorkspace(`${dev.url}${devPath}`);
 	const runtime = yield* startRuntime([workspace.shop, workspace.billing]);
 	const snapshot = yield* runtime.client.runtime.snapshot();
 	return { dev, workspace, runtime, snapshot };
+});
+
+const fetchRedirect = Effect.fnUntraced(function* (url: string, location: string) {
+	const reply = yield* fetchText(url, `/login?redirect=${encodeURIComponent(location)}`);
+	assert.strictEqual(reply.status, 302);
+	return reply.headers.location ?? "";
 });
 
 layer(TestLayer, { excludeTestServices: true })("routing", (it) => {
@@ -162,26 +172,139 @@ layer(TestLayer, { excludeTestServices: true })("routing", (it) => {
 	for (const devHostname of ["127.0.0.1", "::1"]) {
 		it.effect(`keeps running when dev at ${devHostname} sends redirects`, () =>
 			Effect.gen(function* () {
-				const { runtime, snapshot } = yield* setup(devHostname);
+				const { dev, runtime, snapshot } = yield* setup({ devHostname });
 				const shop = findInstance(snapshot, "shop");
 				const billing = findInstance(snapshot, "billing");
 				yield* runtime.client.instances.start({ params: { id: shop.id } });
 				yield* waitForStatus(runtime, shop.id, "running");
 
-				const redirect = yield* fetchText(billing.url, "/redirect");
-				assert.strictEqual(redirect.status, 302);
-				assert.strictEqual(redirect.headers.location, `${billing.url}/landing?a=1`);
-				const relative = yield* fetchText(billing.url, "/relative-redirect");
-				assert.strictEqual(relative.headers.location, "landing");
-				const malformed = yield* fetchText(billing.url, "/malformed-redirect");
-				assert.strictEqual(malformed.status, 302);
-				assert.strictEqual(malformed.headers.location, "http://");
+				const absolute = yield* fetchRedirect(billing.url, `${dev.url}/landing?a=1`);
+				assert.strictEqual(absolute, "/landing?a=1");
+				assert.strictEqual(yield* fetchRedirect(billing.url, "landing"), "landing");
+				assert.strictEqual(yield* fetchRedirect(billing.url, "http://"), "http://");
 
 				yield* runtime.client.runtime.snapshot();
 				assert.strictEqual((yield* fetchText(shop.url)).headers[TARGET_HEADER], "local");
 			}),
 		);
 	}
+
+	it.effect("maps redirects and cookies below the path of the fallback URL", () =>
+		Effect.gen(function* () {
+			const { dev, runtime, snapshot } = yield* setup({ devPath: "/dev" });
+			const { id, url } = findInstance(snapshot, "shop");
+			for (const origin of ["", dev.url]) {
+				const location = yield* fetchRedirect(url, `${origin}/dev/account?a=1`);
+				yield* fetchText(url, location);
+				assert.strictEqual(dev.requests.at(-1), "GET /dev/account?a=1");
+			}
+			assert.deepStrictEqual((yield* fetchText(url)).headers["set-cookie"], [
+				"session=1; Path=/; HttpOnly",
+				"admin=1; Path=/admin",
+				"other=1; Path=/",
+			]);
+
+			yield* runtime.client.instances.start({ params: { id } });
+			yield* waitForStatus(runtime, id, "running");
+			assert.deepStrictEqual((yield* fetchText(url)).headers["set-cookie"], [
+				"session=1; Path=/dev",
+			]);
+		}),
+	);
+
+	it.effect("serves requests that offer an upgrade to HTTP/2 as HTTP/1.1", () =>
+		Effect.gen(function* () {
+			const { runtime, snapshot } = yield* setup();
+			const shop = findInstance(snapshot, "shop");
+			const billing = findInstance(snapshot, "billing");
+			yield* runtime.client.instances.start({ params: { id: shop.id } });
+			yield* waitForStatus(runtime, shop.id, "running");
+
+			const headers = {
+				connection: "Upgrade, HTTP2-Settings",
+				upgrade: "h2c",
+				"http2-settings": "AAMAAABkAAQAAP__",
+				"x-kept": "yes",
+			};
+			for (const [url, target] of [
+				[shop.url, "local"],
+				[billing.url, "dev"],
+			] as const) {
+				yield* fetchText(url, "/offer", { headers });
+				const reply = yield* fetchText(url, "/offer", {
+					method: "POST",
+					headers,
+					body: "hello",
+				});
+				assert.strictEqual(reply.status, 200);
+				assert.strictEqual(reply.headers[TARGET_HEADER], target);
+				const received = yield* decodeEcho(reply);
+				assert.strictEqual(received.body, "hello");
+				assert.strictEqual(received.headers["x-kept"], "yes");
+				assert.notProperty(received.headers, "upgrade");
+				assert.notProperty(received.headers, "http2-settings");
+				assert.notMatch(received.headers["connection"] ?? "", /upgrade|http2/i);
+			}
+			assert.strictEqual((yield* openUpgrade(shop.url)).firstBytes, "shop");
+			assert.strictEqual((yield* openUpgrade(billing.url)).firstBytes, "dev");
+		}),
+	);
+
+	it.effect("keeps running when a target sends an invalid response", () =>
+		Effect.gen(function* () {
+			const { runtime, snapshot } = yield* setup();
+			const shop = findInstance(snapshot, "shop");
+			const billing = findInstance(snapshot, "billing");
+			yield* runtime.client.instances.start({ params: { id: shop.id } });
+			yield* waitForStatus(runtime, shop.id, "running");
+
+			const replies = [
+				{ head: "099 Odd\r\nContent-Length: 2", status: 502 },
+				{ head: "101 Switching Protocols\r\nContent-Length: 2", status: 502 },
+				{
+					head: "101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c",
+					status: 502,
+				},
+				{ head: "200 O\u0001K\r\nContent-Length: 2", status: 200 },
+				{ head: "200 OK\r\nTrailer: x-checksum\r\nContent-Length: 2", status: 200 },
+			];
+			for (const { head, status } of replies) {
+				const raw = encodeURIComponent(`HTTP/1.1 ${head}\r\n\r\nok`);
+				const reply = yield* fetchText(billing.url, `/?raw=${raw}`).pipe(
+					Effect.timeout("5 seconds"),
+				);
+				assert.strictEqual(reply.status, status, head);
+				assert.strictEqual(reply.headers[TARGET_HEADER], "dev");
+			}
+
+			yield* runtime.client.runtime.snapshot();
+			assert.strictEqual((yield* fetchText(shop.url)).headers[TARGET_HEADER], "local");
+		}),
+	);
+
+	it.effect("stops a service that is still starting", () =>
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const path = yield* Path.Path;
+			const { workspace, runtime, snapshot } = yield* setup();
+			const { instances } = runtime.client;
+			const { id, url } = findInstance(snapshot, "shop");
+			const hold = path.join(workspace.shop, "hold");
+			yield* fs.writeFileString(hold, "");
+
+			const { process: starting } = yield* instances.start({ params: { id } });
+			if (starting.status !== "starting") return assert.fail(`It is ${starting.status}`);
+			const stopped = yield* instances.stop({ params: { id } });
+			assert.strictEqual(stopped.process.status, "stopped");
+			assert.isFalse(isProcessAlive(starting.pid));
+
+			yield* fs.remove(hold);
+			assert.strictEqual((yield* fetchText(url)).headers[TARGET_HEADER], "dev");
+			yield* instances.start({ params: { id } });
+			yield* waitForStatus(runtime, id, "running");
+			assert.strictEqual((yield* fetchText(url)).headers[TARGET_HEADER], "local");
+		}),
+	);
 
 	it.effect("keeps running when clients reset their upgrade requests", () =>
 		Effect.gen(function* () {

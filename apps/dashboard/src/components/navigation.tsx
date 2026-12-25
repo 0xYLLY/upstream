@@ -3,6 +3,13 @@ import type { Snapshot } from "@upstreamhq/contracts";
 /** Null shows every service. */
 export type Filter = { kind: "repository" | "group"; id: string } | null;
 
+/** Falls back to every service when the snapshot no longer has what the filter selects. */
+export const keepFilter = (filter: Filter, { repositories, groups }: Snapshot): Filter => {
+	if (filter === null) return null;
+	const options = filter.kind === "repository" ? repositories : groups;
+	return options.some(({ id }) => id === filter.id) ? filter : null;
+};
+
 type Props = {
 	snapshot: Snapshot;
 	filter: Filter;

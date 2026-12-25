@@ -1,4 +1,10 @@
-export { ControlApi, InstanceNotFound, RepositoryError, StartError } from "./control-api";
+export {
+	ConfigurationError,
+	ControlApi,
+	InstanceNotFound,
+	RepositoryError,
+	StartError,
+} from "./control-api";
 export { LogEntrySchema } from "./log-entry";
 export type { LogEntry } from "./log-entry";
 export { PROTOCOL_VERSION, RuntimeInfoSchema } from "./runtime-info";

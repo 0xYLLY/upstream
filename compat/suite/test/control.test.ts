@@ -7,7 +7,7 @@ import { InstanceSchema, SnapshotSchema } from "@upstreamhq/contracts";
 import { startDevServer } from "./support/dev-server";
 import { runExecutable } from "./support/executable";
 import { fetchText, findInstance, startRuntime, waitForStatus } from "./support/runtime";
-import { addWorktree, createWorkspace } from "./support/workspace";
+import { addWorktree, createWorkspace, git } from "./support/workspace";
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer);
 
@@ -132,7 +132,7 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 		}),
 	);
 
-	it.effect("reports an invalid upstream.yaml without stopping the service", () =>
+	it.effect("keeps a service but refuses its old command while upstream.yaml is unusable", () =>
 		Effect.gen(function* () {
 			const fs = yield* FileSystem.FileSystem;
 			const path = yield* Path.Path;
@@ -140,18 +140,96 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 			const { shop } = yield* createWorkspace(url);
 			const runtime = yield* startRuntime([shop]);
 			const { instances, runtime: control } = runtime.client;
-			const { id } = findInstance(yield* control.snapshot(), "shop");
+			const { id, url: serviceUrl } = findInstance(yield* control.snapshot(), "shop");
+			yield* instances.start({ params: { id } });
+			const running = yield* waitForStatus(runtime, id, "running");
+
+			const file = path.join(shop, "upstream.yaml");
+			const config = yield* fs.readFileString(file);
+			yield* fs.writeFileString(file, "name: shop\nservice: {}\n");
+			const broken = yield* control.refresh();
+			const checkout = broken.repositories[0]?.checkouts.find(({ isMain }) => isMain);
+			assert.include(checkout?.problem ?? "", "upstream.yaml");
+			const kept = findInstance(broken, "shop");
+			assert.deepStrictEqual(kept.process, running?.process);
+			assert.strictEqual(kept.configurationProblem, checkout?.problem);
+			assert.isNull(findInstance(broken, "shop-feature").configurationProblem);
+
+			const refused = yield* Effect.flip(instances.restart({ params: { id } }));
+			assert.strictEqual(refused._tag, "ConfigurationError");
+			assert.include(refused.message, checkout?.problem ?? "");
+			assert.deepStrictEqual(
+				findInstance(yield* control.snapshot(), "shop").process,
+				running?.process,
+			);
+			assert.strictEqual(
+				(yield* fetchText(serviceUrl)).headers["x-upstream-target"],
+				"local",
+			);
+
+			const stopped = yield* instances.stop({ params: { id } });
+			assert.strictEqual(stopped.process.status, "stopped");
+			yield* fs.remove(file);
+			yield* control.refresh();
+			const port = ["--port", String(runtime.port)];
+			const start = yield* runExecutable(["start", id, ...port]);
+			assert.strictEqual(start.exitCode, 1);
+			assert.include(start.stderr, "upstream.yaml not found");
+			const status = yield* runExecutable(["status", ...port]);
+			assert.include(status.stdout, "cannot start or restart");
+
+			yield* fs.writeFileString(file, config.replace("server.mjs", "server.mjs --edited"));
+			const recovered = findInstance(yield* control.refresh(), "shop");
+			assert.isNull(recovered.configurationProblem);
+			assert.include(recovered.command, "--edited");
 			yield* instances.start({ params: { id } });
 			yield* waitForStatus(runtime, id, "running");
+		}),
+	);
 
-			yield* fs.writeFileString(
-				path.join(shop, "upstream.yaml"),
-				"name: shop\nservice: {}\n",
-			);
-			const snapshot = yield* control.refresh();
-			const checkout = snapshot.repositories[0]?.checkouts.find(({ isMain }) => isMain);
-			assert.include(checkout?.problem ?? "", "upstream.yaml");
-			assert.strictEqual(findInstance(snapshot, "shop").process.status, "running");
+	it.effect("refuses starts while a repository is unavailable", () =>
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const path = yield* Path.Path;
+			const { url } = yield* startDevServer();
+			const { root, shop } = yield* createWorkspace(url);
+			const nested = path.join(shop, "nested");
+			yield* fs.makeDirectory(nested);
+			const runtime = yield* startRuntime([nested]);
+			const { instances, runtime: control } = runtime.client;
+			const { id } = findInstance(yield* control.snapshot(), "shop");
+			yield* instances.start({ params: { id } });
+			const running = yield* waitForStatus(runtime, id, "running");
+
+			const assertRefused = Effect.fnUntraced(function* (reason: string) {
+				const { repositories, instances: listed } = yield* control.refresh();
+				assert.strictEqual(repositories.length, 1);
+				assert.include(repositories[0]?.problem ?? "", reason);
+				for (const { configurationProblem } of listed)
+					assert.strictEqual(configurationProblem, repositories[0]?.problem);
+				for (const action of [instances.start, instances.restart]) {
+					const refused = yield* Effect.flip(action({ params: { id } }));
+					assert.strictEqual(refused._tag, "ConfigurationError");
+				}
+				const instance = findInstance(yield* control.snapshot(), "shop");
+				assert.deepStrictEqual(instance.process, running?.process);
+			});
+
+			const gitDirectory = path.join(shop, ".git");
+			const movedDirectory = path.join(root, "moved");
+			yield* fs.rename(gitDirectory, movedDirectory);
+			yield* assertRefused("not a git repository");
+			// Git now finds this repository from inside the shop directory.
+			yield* git(root, ["init", "--quiet"]);
+			yield* assertRefused("no longer a Git repository of its own");
+
+			const stopped = yield* instances.stop({ params: { id } });
+			assert.strictEqual(stopped.process.status, "stopped");
+			yield* fs.rename(movedDirectory, gitDirectory);
+			const recovered = yield* control.refresh();
+			assert.isNull(recovered.repositories[0]?.problem);
+			yield* instances.start({ params: { id } });
+			yield* waitForStatus(runtime, id, "running");
 		}),
 	);
 

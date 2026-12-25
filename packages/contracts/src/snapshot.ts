@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import { RuntimeInfoSchema } from "./runtime-info";
 
@@ -37,6 +37,13 @@ export const InstanceSchema = Schema.Struct({
 	url: Schema.String,
 	target: RouteTargetSchema,
 	process: ProcessStateSchema,
+	/**
+	 * Why the last refresh left an old configuration in place. Starts are refused while it is set.
+	 * Runtimes that do not report it count as having no problem.
+	 */
+	configurationProblem: Schema.NullOr(Schema.String).pipe(
+		Schema.withDecodingDefaultKey(Effect.succeed(null)),
+	),
 });
 export type Instance = typeof InstanceSchema.Type;
 
