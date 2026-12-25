@@ -60,10 +60,12 @@ jobs:
                   EXECUTABLE: upstream${{ runner.os == 'Windows' && '.exe' || '' }}
               run: |
                   # An artifact does not keep the execute permission. A tar file does.
-                  tar -czf upstream.tar.gz -C packages/cli LICENSE \
-                      -C dist "$EXECUTABLE" THIRD-PARTY-NOTICES.md NODE-LICENSE
+                  # On Windows, tar cannot read RUNNER_TEMP, so only the shell uses that path.
+                  tar -czf - -C packages/cli LICENSE \
+                      -C dist "$EXECUTABLE" THIRD-PARTY-NOTICES.md NODE-LICENSE \
+                      > "$RUNNER_TEMP/upstream.tar.gz"
                   mkdir "$RUNNER_TEMP/upstream"
-                  tar -xzf upstream.tar.gz -C "$RUNNER_TEMP/upstream"
+                  (cd "$RUNNER_TEMP/upstream" && tar -xzf -) < "$RUNNER_TEMP/upstream.tar.gz"
                   grep -q '^MIT License' "$RUNNER_TEMP/upstream/LICENSE"
                   grep -q '^Node.js is licensed' "$RUNNER_TEMP/upstream/NODE-LICENSE"
                   grep -q '^## effect@' "$RUNNER_TEMP/upstream/THIRD-PARTY-NOTICES.md"
@@ -73,7 +75,7 @@ jobs:
             - uses: actions/upload-artifact@v7
               with:
                   name: upstream-${{ matrix.os }}
-                  path: upstream.tar.gz
+                  path: ${{ runner.temp }}/upstream.tar.gz
                   if-no-files-found: error
                   retention-days: 14
             - name: Check that the build left no changes
