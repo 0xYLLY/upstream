@@ -28,12 +28,16 @@ const resolveExecutable = Effect.gen(function* () {
 });
 
 /** Runs in an empty temporary directory, so relative executable paths do not resolve. */
-export const runExecutable = Effect.fnUntraced(function* (args: readonly string[]) {
+export const spawnExecutable = Effect.fnUntraced(function* (args: readonly string[]) {
 	const fs = yield* FileSystem.FileSystem;
 	const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 	const { command, prefix } = yield* resolveExecutable;
 	const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "upstream-compat-" });
-	const handle = yield* spawner.spawn(ChildProcess.make(command, [...prefix, ...args], { cwd }));
+	return yield* spawner.spawn(ChildProcess.make(command, [...prefix, ...args], { cwd }));
+});
+
+export const runExecutable = Effect.fnUntraced(function* (args: readonly string[]) {
+	const handle = yield* spawnExecutable(args);
 
 	return yield* Effect.all(
 		{

@@ -3,7 +3,7 @@ import { assert, describe, layer } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 
 import { RuntimeInfoSchema } from "@upstreamhq/contracts";
-import { runExecutable } from "./executable";
+import { runExecutable } from "./support/executable";
 
 const decodeRuntimeInfo = Schema.decodeUnknownEffect(Schema.fromJsonString(RuntimeInfoSchema));
 

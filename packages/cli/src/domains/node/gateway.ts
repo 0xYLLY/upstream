@@ -1,0 +1,125 @@
+import { createServer } from "node:http";
+import type { IncomingMessage } from "node:http";
+import type { Socket } from "node:net";
+
+import { Effect, Layer, Option } from "effect";
+import { HttpServerError } from "effect/http";
+import { createProxyServer } from "httpxy";
+import type { ProxyServerOptions } from "httpxy";
+
+import type { RouteTarget } from "@upstreamhq/contracts";
+import { Gateway, RouteTable, TARGET_HEADER } from "../../features/routing";
+
+type Options = { port: number };
+
+const hostnameOf = (request: IncomingMessage) =>
+	(request.headers.host ?? "").replace(/:\d+$/, "").toLowerCase();
+
+const toProxyTarget = (value: string) => {
+	const url = new URL(value);
+	if (!url.hostname.startsWith("[")) return url;
+	// httpxy passes a URL's hostname to Node with the brackets, which Node cannot resolve.
+	return {
+		protocol: url.protocol,
+		hostname: url.hostname.slice(1, -1),
+		port: url.port,
+		pathname: url.pathname,
+	};
+};
+
+const proxyOptionsFor = (target: RouteTarget): ProxyServerOptions =>
+	target.kind === "local"
+		? {
+				target: toProxyTarget(target.url),
+				// A pooled connection could belong to a process that has since been replaced.
+				agent: false,
+				xfwd: true,
+			}
+		: {
+				target: toProxyTarget(target.url),
+				changeOrigin: true,
+				// Keep redirects and cookies on the instance's hostname.
+				autoRewrite: true,
+				protocolRewrite: "http",
+				cookieDomainRewrite: "",
+			};
+
+const describeFailure = (target: RouteTarget) =>
+	target.kind === "local"
+		? "The local process did not answer. The request was not sent to the dev target.\n"
+		: "The dev target did not answer.\n";
+
+export const layerGateway = ({ port }: Options) =>
+	Layer.effect(
+		Gateway,
+		Effect.gen(function* () {
+			const routes = yield* RouteTable;
+			const findTarget = (request: IncomingMessage) =>
+				Option.getOrUndefined(Effect.runSync(routes.lookup(hostnameOf(request))));
+
+			const proxy = createProxyServer();
+			proxy.on("proxyRes", (response) => {
+				delete response.headers[TARGET_HEADER];
+				// This header describes the connection to the target, not the one to the client.
+				delete response.headers.connection;
+			});
+
+			// An upload can take longer than Node's default limit of five minutes.
+			const server = createServer({ requestTimeout: 0, headersTimeout: 60_000 });
+			const sockets = new Set<Socket>();
+			server.on("connection", (socket) => {
+				sockets.add(socket);
+				socket.once("close", () => sockets.delete(socket));
+			});
+
+			// Each request picks its target once. A failure is reported, never sent elsewhere.
+			server.on("request", (request, response) => {
+				const target = findTarget(request);
+				if (target === undefined) {
+					response.writeHead(404, { "content-type": "text/plain" });
+					response.end("No service has this hostname.\n");
+					return;
+				}
+				response.setHeader(TARGET_HEADER, target.kind);
+				proxy.web(request, response, proxyOptionsFor(target)).catch(() => {
+					if (response.headersSent) {
+						response.destroy();
+						return;
+					}
+					response.writeHead(502, { "content-type": "text/plain" });
+					response.end(describeFailure(target));
+				});
+			});
+			server.on("upgrade", (request, socket: Socket, head) => {
+				const target = findTarget(request);
+				if (target === undefined) {
+					socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+					return;
+				}
+				proxy
+					.ws(request, socket, proxyOptionsFor(target), head)
+					.catch(() => socket.destroy());
+			});
+
+			yield* Effect.acquireRelease(
+				Effect.callback<void, HttpServerError.ServeError>((resume) => {
+					server.once("error", (cause) =>
+						resume(Effect.fail(new HttpServerError.ServeError({ cause }))),
+					);
+					server.listen(port, "127.0.0.1", () => resume(Effect.void));
+				}),
+				() =>
+					Effect.callback<void>((resume) => {
+						server.close(() => resume(Effect.void));
+						for (const socket of sockets) socket.destroy();
+					}),
+			);
+			const address = server.address();
+			const boundPort = typeof address === "object" && address !== null ? address.port : port;
+
+			return Gateway.of({
+				hostnameOf: (instanceId) => `${instanceId}.localhost`,
+				urlOf: (instanceId) => `http://${instanceId}.localhost:${boundPort}`,
+			});
+		}),
+	);

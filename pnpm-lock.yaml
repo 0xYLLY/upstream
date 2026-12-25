@@ -232,6 +232,9 @@ importers:
       '@upstreamhq/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.2
       react:
         specifier: 'catalog:'
         version: 19.3.1
@@ -286,14 +289,10 @@ importers:
         version: 5.1.2(@types/node@24.19.5)(vite@8.4.6(@types/node@24.19.5)(yaml@2.9.1))
 
   packages/cli:
-    dependencies:
+    devDependencies:
       '@effect/platform-node':
         specifier: 'catalog:'
         version: 4.2.2(effect@4.2.2)(redis@6.4.0)
-      effect:
-        specifier: 'catalog:'
-        version: 4.2.2
-    devDependencies:
       '@effect/vitest':
         specifier: 'catalog:'
         version: 4.2.2(effect@4.2.2)(vitest@5.1.2(@types/node@24.19.5)(vite@8.4.6(@types/node@24.19.5)(yaml@2.9.1)))
@@ -303,6 +302,15 @@ importers:
       '@upstreamhq/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@upstreamhq/dashboard':
+        specifier: workspace:*
+        version: link:../../apps/dashboard
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.2
+      httpxy:
+        specifier: ^0.5.6
+        version: 0.5.6
       tla-ts:
         specifier: 'catalog:'
         version: 0.0.25
@@ -1149,6 +1157,9 @@ packages:
 
   hookable@6.1.2:
     resolution: {integrity: sha512-+abwxtiEA52GCVIsQqut3S/uKTbUwYIp4Pe/vv+6py5XiXBCqMZHg6pA6Y5qhgLSEys0/cYuPbO0z1QFj5ZCmg==}
+
+  httpxy@0.5.6:
+    resolution: {integrity: sha512-iqc3nOxvNb5FxbhJozt8wNmHgjlmk4zzba512jMEXVwHCEBCbGAj49eGfy5PI8ts3/LFSFq8siiSNqwfY1AlfQ==}
 
   human-id@4.2.2:
     resolution: {integrity: sha512-Z+8unD6em/MJwyrkWQ2M3wygRGI1+MztbutiNwk1DCuEPXOZRWGjtcMPZYP1exY9iNZMhd7ZOSMQSo9WYtiQRw==}
@@ -2124,6 +2135,8 @@ snapshots:
       resolve-pkg-maps: 1.0.0
 
   hookable@6.1.2: {}
+
+  httpxy@0.5.6: {}
 
   human-id@4.2.2: {}
 
