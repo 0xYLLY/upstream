@@ -8,7 +8,7 @@ import { createProxyServer } from "httpxy";
 import type { ProxyServerOptions } from "httpxy";
 
 import type { RouteTarget } from "@upstreamhq/contracts";
-import { Gateway, RouteTable, TARGET_HEADER } from "../../features/routing";
+import { Gateway, localizeRedirect, RouteTable, TARGET_HEADER } from "../../features/routing";
 
 type Options = { port: number };
 
@@ -42,19 +42,6 @@ const proxyOptionsFor = (target: RouteTarget): ProxyServerOptions =>
 				cookieDomainRewrite: "",
 			};
 
-/** Keeps a redirect within the dev target on the instance's hostname. */
-const rewriteLocation = (location: string, fallback: string, host: string) => {
-	const { host: fallbackHost, protocol } = new URL(fallback);
-	// A relative location does not parse here. It needs no change, because it names no host.
-	const url = URL.parse(location.startsWith("//") ? `${protocol}${location}` : location);
-	if (url === null || url.host !== fallbackHost) return location;
-	url.protocol = "http:";
-	// Setting a host without a port would keep the old port.
-	url.port = "";
-	url.host = host;
-	return url.href;
-};
-
 const describeFailure = (target: RouteTarget) =>
 	target.kind === "local"
 		? "The local process did not answer. The request was not sent to the dev target.\n"
@@ -74,9 +61,12 @@ export const layerGateway = ({ port }: Options) =>
 			proxy.on("proxyRes", (response, request) => {
 				const fallback = fallbacks.get(request);
 				const { location } = response.headers;
-				const { host } = request.headers;
-				if (fallback !== undefined && location !== undefined && host !== undefined)
-					response.headers.location = rewriteLocation(location, fallback, host);
+				if (fallback !== undefined && location !== undefined)
+					response.headers.location = localizeRedirect({
+						location,
+						fallback,
+						requestUrl: request.url ?? "/",
+					});
 				delete response.headers[TARGET_HEADER];
 				// This header describes the connection to the target, not the one to the client.
 				delete response.headers.connection;

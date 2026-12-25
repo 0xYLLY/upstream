@@ -20,12 +20,21 @@ const TARGET_HEADER = "x-upstream-target";
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer);
 
-const setup = Effect.fnUntraced(function* (devHostname?: string) {
+const setup = Effect.fnUntraced(function* (
+	options: { devHostname?: string; devPath?: string } = {},
+) {
+	const { devHostname, devPath = "" } = options;
 	const dev = yield* startDevServer(devHostname);
-	const workspace = yield* createWorkspace(dev.url);
+	const workspace = yield* createWorkspace(`${dev.url}${devPath}`);
 	const runtime = yield* startRuntime([workspace.shop, workspace.billing]);
 	const snapshot = yield* runtime.client.runtime.snapshot();
 	return { dev, workspace, runtime, snapshot };
+});
+
+const fetchRedirect = Effect.fnUntraced(function* (url: string, location: string) {
+	const reply = yield* fetchText(url, `/login?redirect=${encodeURIComponent(location)}`);
+	assert.strictEqual(reply.status, 302);
+	return reply.headers.location ?? "";
 });
 
 layer(TestLayer, { excludeTestServices: true })("routing", (it) => {
@@ -162,26 +171,34 @@ layer(TestLayer, { excludeTestServices: true })("routing", (it) => {
 	for (const devHostname of ["127.0.0.1", "::1"]) {
 		it.effect(`keeps running when dev at ${devHostname} sends redirects`, () =>
 			Effect.gen(function* () {
-				const { runtime, snapshot } = yield* setup(devHostname);
+				const { dev, runtime, snapshot } = yield* setup({ devHostname });
 				const shop = findInstance(snapshot, "shop");
 				const billing = findInstance(snapshot, "billing");
 				yield* runtime.client.instances.start({ params: { id: shop.id } });
 				yield* waitForStatus(runtime, shop.id, "running");
 
-				const redirect = yield* fetchText(billing.url, "/redirect");
-				assert.strictEqual(redirect.status, 302);
-				assert.strictEqual(redirect.headers.location, `${billing.url}/landing?a=1`);
-				const relative = yield* fetchText(billing.url, "/relative-redirect");
-				assert.strictEqual(relative.headers.location, "landing");
-				const malformed = yield* fetchText(billing.url, "/malformed-redirect");
-				assert.strictEqual(malformed.status, 302);
-				assert.strictEqual(malformed.headers.location, "http://");
+				const absolute = yield* fetchRedirect(billing.url, `${dev.url}/landing?a=1`);
+				assert.strictEqual(absolute, "/landing?a=1");
+				assert.strictEqual(yield* fetchRedirect(billing.url, "landing"), "landing");
+				assert.strictEqual(yield* fetchRedirect(billing.url, "http://"), "http://");
 
 				yield* runtime.client.runtime.snapshot();
 				assert.strictEqual((yield* fetchText(shop.url)).headers[TARGET_HEADER], "local");
 			}),
 		);
 	}
+
+	it.effect("follows redirects below the path of the fallback URL", () =>
+		Effect.gen(function* () {
+			const { dev, snapshot } = yield* setup({ devPath: "/dev" });
+			const { url } = findInstance(snapshot, "shop");
+			for (const origin of ["", dev.url]) {
+				const location = yield* fetchRedirect(url, `${origin}/dev/account?a=1`);
+				yield* fetchText(url, location);
+				assert.strictEqual(dev.requests.at(-1), "GET /dev/account?a=1");
+			}
+		}),
+	);
 
 	it.effect("keeps running when clients reset their upgrade requests", () =>
 		Effect.gen(function* () {
