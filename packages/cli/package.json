@@ -1,0 +1,48 @@
+{
+	"name": "@upstreamhq/cli",
+	"version": "0.0.0",
+	"description": "Run selected services locally with a shared development fallback.",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/0xYLLY/upstream.git",
+		"directory": "packages/cli"
+	},
+	"bin": {
+		"upstream": "./dist/main.mjs"
+	},
+	"files": [
+		"dist"
+	],
+	"type": "module",
+	"exports": {
+		"./package.json": "./package.json"
+	},
+	"publishConfig": {
+		"exports": {
+			"./package.json": "./package.json"
+		}
+	},
+	"scripts": {
+		"build": "tsdown",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"verify": "tla -noTE models/route-ownership.tla.ts"
+	},
+	"dependencies": {
+		"@effect/platform-node": "catalog:",
+		"effect": "catalog:"
+	},
+	"devDependencies": {
+		"@effect/vitest": "catalog:",
+		"@types/node": "catalog:",
+		"@upstreamhq/contracts": "workspace:*",
+		"tla-ts": "catalog:",
+		"tsdown": "catalog:",
+		"typescript": "catalog:",
+		"vitest": "catalog:"
+	},
+	"engines": {
+		"node": ">=24.11.0"
+	}
+}

@@ -1,0 +1,30 @@
+{
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"plugins": ["typescript", "unicorn", "oxc", "import", "react", "vitest"],
+	"categories": {
+		"correctness": "error",
+		"suspicious": "error"
+	},
+	"rules": {
+		"eslint/no-underscore-dangle": ["error", { "allow": ["_tag"] }],
+		"import/consistent-type-specifier-style": ["error", "prefer-top-level"],
+		"import/no-default-export": "error",
+		"import/no-unassigned-import": ["error", { "allow": ["**/*.css"] }],
+		"react/jsx-curly-brace-presence": ["error", { "props": "always", "children": "never" }],
+		"react/no-array-index-key": "error",
+		"react/react-in-jsx-scope": "off",
+		"typescript/consistent-type-definitions": ["error", "type"],
+		"typescript/consistent-type-imports": "error",
+		"typescript/no-explicit-any": "error",
+		"typescript/no-non-null-assertion": "error",
+		"unicorn/filename-case": ["error", { "case": "kebabCase" }],
+		"unicorn/no-array-for-each": "error"
+	},
+	"overrides": [
+		{
+			"files": ["**/*.config.ts", "vitest.shared.ts"],
+			"rules": { "import/no-default-export": "off" }
+		}
+	],
+	"ignorePatterns": ["**/dist/**"]
+}
