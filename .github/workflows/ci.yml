@@ -33,3 +33,40 @@ jobs:
             - run: pnpm run check
             - name: Check that the build left no changes
               run: git diff --exit-code
+
+    package:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-latest, windows-latest]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 15
+        env:
+            TURBO_TELEMETRY_DISABLED: "1"
+        steps:
+            - uses: actions/checkout@v7
+            - uses: pnpm/action-setup@v6
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: ^26.9.0
+                  cache: pnpm
+            - run: pnpm install --frozen-lockfile
+            - run: pnpm run package
+            - name: Test the executable outside the checkout
+              shell: bash
+              env:
+                  EXECUTABLE: upstream${{ runner.os == 'Windows' && '.exe' || '' }}
+              run: |
+                  cp "packages/cli/dist/$EXECUTABLE" "$RUNNER_TEMP"
+                  UPSTREAM_EXECUTABLE="$RUNNER_TEMP/$EXECUTABLE" \
+                      pnpm --filter @upstreamhq/compat.suite run test
+                  # An artifact does not keep the execute permission. A tar file does.
+                  tar -czf upstream.tar.gz -C packages/cli/dist "$EXECUTABLE"
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: upstream-${{ matrix.os }}
+                  path: upstream.tar.gz
+                  if-no-files-found: error
+                  retention-days: 14
+            - name: Check that the build left no changes
+              run: git diff --exit-code

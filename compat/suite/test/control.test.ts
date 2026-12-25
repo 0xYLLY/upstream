@@ -167,6 +167,9 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 			const page = yield* fetchText(dashboard);
 			assert.strictEqual(page.status, 200);
 			assert.include(page.body, "<title>Upstream</title>");
+			for (const [, asset] of page.body.matchAll(/(?:src|href)="(\/[^"]+)"/g)) {
+				assert.strictEqual((yield* fetchText(dashboard, asset)).status, 200, asset);
+			}
 
 			const refused = [
 				{ origin: "https://example.com" },

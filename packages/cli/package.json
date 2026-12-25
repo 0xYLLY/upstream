@@ -25,6 +25,7 @@
 	},
 	"scripts": {
 		"build": "tsdown",
+		"package": "tsdown --config tsdown.exe.config.ts",
 		"typecheck": "tsc --noEmit",
 		"test": "vitest run",
 		"verify": "tla -noTE models/route-ownership.tla.ts"
