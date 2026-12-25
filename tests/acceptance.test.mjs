@@ -1,7 +1,7 @@
 // Drives the built executable from outside: UPSTREAM_EXECUTABLE, or dist/upstream(.exe).
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -15,6 +15,7 @@ const executable =
   fileURLToPath(new URL(`../dist/upstream${process.platform === 'win32' ? '.exe' : ''}`, import.meta.url))
 
 const SERVER = `
+import { writeFileSync } from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 const checkout = path.basename(process.cwd())
@@ -24,6 +25,7 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/crash') process.exit(3)
   if (req.url === '/drop') return req.socket.destroy()
   if (req.url === '/hang') return
+  if (req.url === '/slow') await new Promise((resolve) => setTimeout(resolve, 1500))
   let body = ''
   for await (const chunk of req) body += chunk
   if (req.url === '/fail') res.statusCode = 500
@@ -33,6 +35,10 @@ server.on('upgrade', (req, socket) => {
   socket.write('HTTP/1.1 101 Switching Protocols\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n\\r\\n')
   socket.pipe(socket)
 })
+process.on('SIGTERM', () => setTimeout(() => {
+  writeFileSync('cleaned-up', '')
+  process.exit()
+}, 300))
 setTimeout(() => server.listen(Number(process.env.PORT), '127.0.0.1'), 400)
 `
 
@@ -152,7 +158,7 @@ after(async () => {
   if (root) await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
 })
 
-const timed = (name, body) => test(name, { timeout: 15_000 }, body)
+const timed = (name, ...rest) => test(name, { timeout: 15_000, ...(rest.length > 1 && rest[0]) }, rest.at(-1))
 
 timed('a worktree path registers its repository, and the command line adds another', async () => {
   const added = await cli('add', path.join(root, 'billing'), '--json')
@@ -229,6 +235,41 @@ timed('clients that leave or stay silent give their connections back', async () 
   }
 })
 
+timed('a client that finishes sending early still gets a slow response', async () => {
+  const body = 'order'
+  const text = await new Promise((resolve, reject) => {
+    const socket = net.connect({ port: ready.gatewayPort, host: '127.0.0.1', allowHalfOpen: true })
+    let received = ''
+    socket.on('data', (chunk) => { received += chunk })
+    socket.on('error', reject)
+    socket.on('end', () => {
+      socket.destroy()
+      resolve(received)
+    })
+    socket.end(`POST /slow HTTP/1.1\r\nHost: ${shop}.localhost\r\nContent-Length: ${body.length}\r\n\r\n${body}`)
+  })
+  assert.match(text, /^HTTP\/1\.1 200 /)
+  assert.match(text, /"body":"order"/)
+})
+
+timed('a client that finishes sending gets an answer even if its service never gives one', async () => {
+  const began = Date.now()
+  const text = await new Promise((resolve, reject) => {
+    const socket = net.connect({ port: ready.gatewayPort, host: '127.0.0.1', allowHalfOpen: true })
+    let received = ''
+    socket.on('data', (chunk) => { received += chunk })
+    socket.on('error', reject)
+    socket.on('end', () => {
+      socket.destroy()
+      resolve(received)
+    })
+    socket.end(`GET /hang HTTP/1.1\r\nHost: ${shop}.localhost\r\n\r\n`)
+  })
+  assert.match(text, /^HTTP\/1\.1 502 /)
+  assert.match(text, /x-upstream-target: local/)
+  assert.ok(Date.now() - began < 8000)
+})
+
 timed('an upgraded connection carries bytes both ways', async () => {
   const socket = net.connect(ready.gatewayPort, '127.0.0.1')
   try {
@@ -270,6 +311,33 @@ timed('stopping one worktree returns only that URL to dev', async () => {
   assert.equal(JSON.parse((await visit(shop)).text).from, 'dev')
   assert.equal(JSON.parse((await visit(feature)).text).from, 'shop feature')
   assert.match((await cli('status')).stdout, /served by local/)
+})
+
+timed('commands that race with a start never wedge a service', async () => {
+  for (let round = 0; round < 15; round += 1) {
+    const answers = await Promise.all([act(shop, 'restart'), act(shop, 'restart'), act(shop, 'start'), act(shop, 'stop')])
+    assert.ok(answers.every((a) => a.status === 200))
+    const stopped = await act(shop, 'stop')
+    assert.equal(JSON.parse(stopped.text).process.status, 'stopped')
+  }
+  await act(shop, 'start')
+  await running(shop)
+  await act(shop, 'stop')
+})
+
+timed('stopping asks a service behind a shell to end first', { skip: process.platform === 'win32' && 'Windows ends the job at once' }, async () => {
+  const mark = path.join(root, 'shop', 'cleaned-up')
+  await rm(mark, { force: true })
+  const file = path.join(root, 'shop', 'upstream.yaml')
+  const config = await readFile(file, 'utf8')
+  await writeFile(file, config.replace('node server.mjs', 'true && node server.mjs; true'))
+  await cli('refresh')
+  await act(shop, 'start')
+  await running(shop)
+  await act(shop, 'stop')
+  await readFile(mark)
+  await writeFile(file, config)
+  await cli('refresh')
 })
 
 timed('a crash is reported and returns the URL to dev', async () => {

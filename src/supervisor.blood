@@ -3,6 +3,7 @@ namespace upstream
 priv const MAX_LINE: u64 = 16_384
 /// How long a process on Linux gets to end by itself before its group is killed.
 priv const STOP_GRACE_NS: u64 = 3_000_000_000
+priv const GROUP_LOOK_NS: u64 = 100_000_000
 
 /// One spawned process. Only the supervisor holds these, so nothing else can start a second one.
 linear struct Proc {
@@ -13,6 +14,7 @@ linear struct Proc {
     out: std.bytes.Bytes
     err: std.bytes.Bytes
     kill_at: Option<u64>
+    next_look: u64
 }
 
 struct Launch {
@@ -51,7 +53,7 @@ priv fn spawn(l: Launch) -> Proc needs { std.sys.Net, std.sys.Process, std.sys.E
         own_group: true,
         reset_sigpipe: true,
     })?
-    Proc { id: l.id.clone(), run: l.run, port, child, out: .new(), err: .new(), kill_at: .None }
+    Proc { id: l.id.clone(), run: l.run, port, child, out: .new(), err: .new(), kill_at: .None, next_look: 0 }
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -123,34 +125,55 @@ priv fn finish(move p: Proc, state: std.sync.Mutex<State>, code: Option<u64>) ne
     }
 }
 
+/// Signals every process of the group that `spawn` made. Signal 0 only asks whether one is left.
+/// The shell sends it, because `std.sys.Process.kill` reaches only one process.
+priv fn signal_group(p: Proc, signal: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.shell_command("kill -$signal -${p.child.pid()}")
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    out.status is .Code(0)
+}
+
+/// Returns true when nothing of a stopping process is worth waiting for any longer.
+priv fn stop_step(mut p: Proc) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if std.os.target() is .Windows { return true }
+    let now = std.sys.Clock.now()
+    if p.kill_at is .None {
+        p.kill_at = .Some(now + STOP_GRACE_NS)
+        return !signal_group(p, "TERM")
+    }
+    if now >= (p.kill_at ?? now) { return true }
+    if now < p.next_look { return false }
+    p.next_look = now + GROUP_LOOK_NS
+    !signal_group(p, "0")
+}
+
 priv fn kill(move p: Proc) needs { std.sys.Process } {
     let Proc { child, .. } = move p
     std.sys.IoChild.abort(move child)
 }
 
-priv fn step(move p: Proc, state: std.sync.Mutex<State>) -> Option<Proc> needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+priv fn step(move p: Proc, state: std.sync.Mutex<State>) -> Option<Proc> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env } {
     read_output(mut p, state, false)
-    let exit = p.child.try_wait() ?? .None
-    if exit is .Some(status) {
-        let code: Option<u64> = if status is .Code(c) { .Some(c.to_u64()) } else { .None }
-        finish(move p, state, code)
-        return .None
-    }
     let status = state.with { mut s =>
         if s.index_of(p.id) is .Some(n) { s.instances[n].slot.status } else { Status.Stopping }
     }
-    if status == Status.Starting { probe(p, state) }
+    // Also reaps the shell. Until then the shell alone would keep its group alive.
+    let exit = p.child.try_wait() ?? .None
     if status == Status.Stopping {
-        let now = std.sys.Clock.now()
-        if p.kill_at is .None {
-            let asked = !(std.os.target() is .Windows) && (try std.sys.Process.kill(p.child.pid().to_u64(), 15)).is_ok()
-            p.kill_at = .Some(if asked { now + STOP_GRACE_NS } else { now })
-        }
-        if now >= (p.kill_at ?? now) {
+        // The shell may end before the processes it started, so its exit does not end the wait.
+        if stop_step(mut p) {
             finish(move p, state, .None)
             return .None
         }
+        return .Some(move p)
     }
+    if exit is .Some(ended) {
+        let code: Option<u64> = if ended is .Code(c) { .Some(c.to_u64()) } else { .None }
+        finish(move p, state, code)
+        return .None
+    }
+    if status == Status.Starting { probe(p, state) }
     .Some(move p)
 }
 
@@ -158,7 +181,8 @@ priv fn take_launches(state: std.sync.Mutex<State>) -> Vec<Launch> {
     state.with { mut s =>
         let due: Vec<Launch> = []
         for i in mut s.instances {
-            if i.slot.status == Status.Starting && i.spawned < i.slot.run {
+            if i.slot.is_waiting() {
+                i.slot.take_run()
                 due.push(Launch { id: i.id.clone(), run: i.slot.run, command: i.command.clone(), cwd: i.cwd.clone() })
             }
         }

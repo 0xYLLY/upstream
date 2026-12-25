@@ -16,6 +16,8 @@ pub struct Slot {
     pub status: Status = .Stopped
     pub run: u64 = 0
     pub start_again: bool = false
+    /// The last run that the supervisor took to spawn. Before that, no process can report an end.
+    pub taken: u64 = 0
 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -33,6 +35,12 @@ priv fn Slot.begin(mut s: Slot) {
     s.start_again = false
 }
 
+/// True until the supervisor takes the current run. Stopping then has no process to wait for.
+pub fn Slot.is_waiting(s: Slot) -> bool { s.status == Status.Starting && s.taken < s.run }
+
+/// Claims the current run. From here its spawn must end in a process or in `Ended`.
+pub fn Slot.take_run(mut s: Slot) { s.taken = s.run }
+
 /// A new run begins only from a state in which the previous process has ended.
 pub fn Slot.apply(mut s: Slot, event: Event) {
     match event {
@@ -41,21 +49,21 @@ pub fn Slot.apply(mut s: Slot, event: Event) {
             .Stopping => { s.start_again = true },
             .Starting | .Running => {},
         },
-        .Stop => match s.status {
+        .Stop => if s.is_waiting() { s.status = .Stopped } else { match s.status {
             .Starting | .Running | .Stopping => {
                 s.status = .Stopping
                 s.start_again = false
             },
             .Exited => { s.status = .Stopped },
             .Stopped => {},
-        },
-        .Restart => match s.status {
+        } },
+        .Restart => if !s.is_waiting() { match s.status {
             .Starting | .Running | .Stopping => {
                 s.status = .Stopping
                 s.start_again = true
             },
             .Stopped | .Exited => s.begin(),
-        },
+        } },
         .Ready { run } => if run == s.run && s.status == Status.Starting { s.status = .Running },
         .Ended { run } => if run == s.run {
             match s.status {

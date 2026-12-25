@@ -146,13 +146,15 @@ priv fn command(id: str, event: Event, state: std.sync.Mutex<State>) -> Outcome 
         let late = std.sys.Clock.now() >= deadline
         let outcome: Option<Outcome> = state.with { mut s =>
             let .Some(n) = s.index_of(id) else { return .Some(.Missing) }
-            let i = s.instances[n].clone()
-            let settled = i.slot.status != Status.Stopping && (stops || i.spawned == i.slot.run)
+            let slot = s.instances[n].slot
+            let spawning = slot.status == Status.Starting && s.instances[n].spawned < slot.run
+            let settled = slot.status != Status.Stopping && (stops || !spawning)
             if !settled && !late { return .None }
-            if !stops && i.slot.status == Status.Exited && i.exit_code is .None && !i.logs.is_empty() {
-                return .Some(.Failed(i.logs[i.logs.len() - 1].text.clone()))
+            let lines = s.instances[n].logs.len()
+            if !stops && slot.status == Status.Exited && s.instances[n].exit_code is .None && lines > 0 {
+                return .Some(.Failed(s.instances[n].logs[lines - 1].text.clone()))
             }
-            .Some(.Done(i.view(s.gateway_port)))
+            .Some(.Done(s.instances[n].view(s.gateway_port)))
         }
         if outcome is .Some(done) { return done }
         std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })

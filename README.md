@@ -87,8 +87,12 @@ picks a free one, and `--json` prints the ports. Pass the same `--port` to the o
 - It forgets its repositories when it exits. Pass them to `ui` again.
 - It reads worktrees and configuration when you add a repository or refresh, not when files change.
 - It handles 48 service connections and 24 dashboard or command connections at a time. More wait.
-- On Windows, stopping a service ends its processes at once. On Linux they get `SIGTERM`, then
-  `SIGKILL` after three seconds.
+- On Windows, stopping a service ends its processes at once. On Linux the shell and everything it
+  started get `SIGTERM`, then `SIGKILL` after three seconds. A process that moves to its own process
+  group gets neither.
+- If a client closes its side of the connection before it has the response, Upstream waits until the
+  target has sent nothing for five seconds. It then ends the request. A client that left holds one of
+  the 48 connections for that long.
 - If Upstream itself is killed with `SIGKILL` on Linux, its services keep running.
 - Another program can take a service's port in the moment between Upstream choosing it and the service
   listening on it.

@@ -1,8 +1,9 @@
 namespace upstream
 
 /// `Overlap` starts a replacement without waiting. `StaleReady` forgets which process was ready.
+/// `Wedge` waits for the end of a process that was never spawned.
 @derive(Copy, Eq)
-enum Variant { Real, Overlap, StaleReady }
+enum Variant { Real, Overlap, StaleReady, Wedge }
 
 @derive(Copy)
 struct LifecycleModel { variant: Variant }
@@ -11,7 +12,8 @@ struct LifecycleModel { variant: Variant }
 @derive(Copy, Eq, Ord, Hash)
 struct World {
     slot: Slot = Slot {}
-    spawned: u64 = 0
+    /// The run that the supervisor has taken but not yet spawned.
+    spawning: u64 = 0
     process: u64 = 0
     second: u64 = 0
     accepts: bool = false
@@ -20,7 +22,7 @@ struct World {
 }
 
 @derive(Copy, Eq, Ord, Hash)
-enum Action { Start, Stop, Restart, Spawn, Accept, ReportReady, End }
+enum Action { Start, Stop, Restart, Take, Spawn, FailSpawn, Accept, ReportReady, End }
 
 priv const MAX_RUNS: u64 = 4
 
@@ -33,7 +35,11 @@ impl verify.Model<World, Action> for LifecycleModel {
             out.push(.Start)
             out.push(.Restart)
         }
-        if w.slot.status == Status.Starting && w.spawned < w.slot.run { out.push(.Spawn) }
+        if w.slot.is_waiting() && w.spawning == 0 { out.push(.Take) }
+        if w.spawning != 0 {
+            out.push(.Spawn)
+            out.push(.FailSpawn)
+        }
         if w.process != 0 && !w.accepts { out.push(.Accept) }
         if w.ready_report != 0 { out.push(.ReportReady) }
         if w.process != 0 { out.push(.End) }
@@ -43,11 +49,19 @@ impl verify.Model<World, Action> for LifecycleModel {
         let next = w
         match a {
             .Start => next.slot.apply(.Start),
-            .Stop => next.slot.apply(.Stop),
+            .Stop => if m.variant == Variant.Wedge && w.slot.is_waiting() { next.slot.status = .Stopping } else { next.slot.apply(.Stop) },
             .Restart => if m.variant == Variant.Overlap && w.slot.status == Status.Running { next.slot = Slot { status: .Starting, run: w.slot.run + 1 } } else { next.slot.apply(.Restart) },
+            .Take => {
+                next.slot.take_run()
+                next.spawning = w.slot.run
+            },
             .Spawn => {
-                next.spawned = w.slot.run
-                if w.process == 0 { next.process = w.slot.run } else { next.second = w.slot.run }
+                next.spawning = 0
+                if w.process == 0 { next.process = w.spawning } else { next.second = w.spawning }
+            },
+            .FailSpawn => {
+                next.spawning = 0
+                next.slot.apply(.Ended(w.spawning))
             },
             .Accept => {
                 next.accepts = true
@@ -68,6 +82,9 @@ impl verify.Model<World, Action> for LifecycleModel {
 
     fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
         if w.second != 0 { broken.push(verify.FailureId.invariant("spawn", verify.FailureKind.Custom("two processes at once"))) }
+        if w.slot.status == Status.Stopping && w.process == 0 && w.spawning == 0 {
+            broken.push(verify.FailureId.invariant("stop", verify.FailureKind.Custom("stopping with nothing left to end")))
+        }
         if w.slot.is_local() && !(w.process == w.slot.run && w.accepts) {
             broken.push(verify.FailureId.invariant("route", verify.FailureKind.Custom("local without a ready process")))
         }
@@ -80,7 +97,9 @@ impl verify.Named<Action> for LifecycleModel {
             .Start => "start",
             .Stop => "stop",
             .Restart => "restart",
+            .Take => "take",
             .Spawn => "spawn",
+            .FailSpawn => "fail to spawn",
             .Accept => "accept",
             .ReportReady => "report ready",
             .End => "end",
@@ -96,7 +115,21 @@ test "a replacement never overlaps the old process or inherits its readiness" {
     assert verdict(.Real) is verify.Proof.Proved { .. }
 }
 
-test "the model catches an overlap and a stale readiness report" {
+test "the model catches an overlap, a stale readiness report and a wedged stop" {
     assert verdict(.Overlap) is verify.Proof.Violated { .. }
     assert verdict(.StaleReady) is verify.Proof.Violated { .. }
+    assert verdict(.Wedge) is verify.Proof.Violated { .. }
+}
+
+test "a run that was not taken stops at once, and restarting it keeps it" {
+    let slot = Slot {}
+    slot.apply(.Restart)
+    slot.apply(.Restart)
+    assert slot.status == Status.Starting && slot.run == 1
+    slot.apply(.Stop)
+    assert slot.status == Status.Stopped
+    slot.apply(.Start)
+    slot.take_run()
+    slot.apply(.Stop)
+    assert slot.status == Status.Stopping
 }
