@@ -6,6 +6,7 @@ import type { RouteTarget } from "@upstreamhq/contracts";
 export class RouteTable extends Context.Service<
 	RouteTable,
 	{
+		readonly hostnames: Effect.Effect<readonly string[]>;
 		register(hostname: string, target: Effect.Effect<RouteTarget>): Effect.Effect<void>;
 		unregister(hostname: string): Effect.Effect<void>;
 		lookup(hostname: string): Effect.Effect<Option.Option<RouteTarget>>;
@@ -15,6 +16,7 @@ export class RouteTable extends Context.Service<
 		const targets = new Map<string, Effect.Effect<RouteTarget>>();
 
 		return RouteTable.of({
+			hostnames: Effect.sync(() => [...targets.keys()]),
 			register: (hostname, target) => Effect.sync(() => targets.set(hostname, target)),
 			unregister: (hostname) => Effect.sync(() => targets.delete(hostname)),
 			lookup: (hostname) =>

@@ -171,3 +171,14 @@ export const isProcessAlive = (pid: number) => {
 		return false;
 	}
 };
+
+export const isPortOpen = (port: number) =>
+	Effect.callback<boolean>((resume) => {
+		const socket = connect({ host: "127.0.0.1", port });
+		socket.once("connect", () => {
+			socket.destroy();
+			resume(Effect.succeed(true));
+		});
+		socket.once("error", () => resume(Effect.succeed(false)));
+		return Effect.sync(() => socket.destroy());
+	});
