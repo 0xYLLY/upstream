@@ -1,0 +1,189 @@
+namespace upstream
+
+priv const CONTROL_WORKERS: u64 = 24
+priv const GATEWAY_WORKERS: u64 = 48
+
+priv const USAGE: str = "Usage: upstream <command> [options]
+
+  ui [directory ...]    Run Upstream and serve the dashboard
+  add <directory>       Register a repository and its worktrees
+  refresh               Read worktrees and configuration again
+  status                List services and what serves them
+  start <id>            Start a service from its checkout
+  stop <id>             Stop it, so dev serves its URL again
+  restart <id>          Stop it, then start it
+  logs <id> [--follow]  Print stdout and stderr
+  shutdown              Stop every process and Upstream itself
+  info                  Print version information as JSON
+
+  --port <n>            Dashboard port, 4780 by default
+  --gateway-port <n>    Port of the service URLs, 4781 by default (ui only)
+  --json                Print JSON
+  --version             Print the version
+"
+
+pub struct Options {
+    pub command: str = ""
+    pub operands: Vec<str> = []
+    pub port: u16 = 4780
+    pub gateway_port: u16 = 4781
+    pub json: bool = false
+    pub follow: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Ready {
+    url: str
+    port: u16
+    gateway_port: u16
+}
+
+priv fn parse_port(flag: str, value: str) -> u16 fails { Failure } {
+    let n = std.num.parse_u64(value) ?? 65_536
+    if n > 65_535 { fail Failure { message: "$flag needs a port number." } }
+    n.to_u16()
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { Failure } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--json" { o.json = true }
+        else if arg == "--follow" { o.follow = true }
+        else if arg == "--port" || arg == "--gateway-port" {
+            let port = parse_port(arg, if i < args.len() { args[i].clone() } else { "" })?
+            i += 1
+            if arg == "--port" { o.port = port } else { o.gateway_port = port }
+        }
+        else if o.command.is_empty() { o.command = arg }
+        else if arg.starts_with("--") { fail Failure { message: "There is no option $arg." } }
+        else { o.operands.push(arg) }
+    }
+    o
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { Failure } {
+    match move (try std.sys.Net.listen(.localhost(port), std.sys.ListenOptions {})) {
+        .Ok(fd) => move fd,
+        .Err(e) => fail Failure { message: "Cannot listen on 127.0.0.1:$port: $e" },
+    }
+}
+
+priv fn run_ui(o: Options)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { Failure, std.sys.IoError } {
+    let control = listen(o.port)?
+    defer std.sys.Net.close_quiet(move control)
+    let gateway = listen(o.gateway_port)?
+    defer std.sys.Net.close_quiet(move gateway)
+    let port = std.sys.Net.local_port(control)?
+    let gateway_port = std.sys.Net.local_port(gateway)?
+    let state = std.sync.Mutex.new(State { gateway_port })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let turn = std.sync.Mutex.new(ScanTurn {})
+    defer { let _ = std.sync.Mutex.into_inner(move turn) }
+    let control_door = std.sync.Mutex.new(Door {})
+    defer { let _ = std.sync.Mutex.into_inner(move control_door) }
+    let gateway_door = std.sync.Mutex.new(Door {})
+    defer { let _ = std.sync.Mutex.into_inner(move gateway_door) }
+    for path in o.operands {
+        try { add_repository(path, state, turn)? } catch { Problem { message } => fail Failure { message } }
+    }
+    // Without signal support, as on some hosts, a killed Upstream still takes its Windows job objects with it.
+    let watcher = (try std.sys.Signals.open([.Int, .Term])).ok()
+    defer { if move watcher is .Some(w) { std.sys.Signals.close(move w) ?? () } }
+    let url = "http://localhost:$port"
+    let line = if o.json { std.json.encode(Ready { url, port, gateway_port }) } else { "Upstream is ready at $url" }
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    scope {
+        let token = std.tasks.scope_token()
+        let controls = fork { 
+            std.tasks.for_n_unordered(CONTROL_WORKERS, CONTROL_WORKERS, { _ =>
+                accept_loop(control, control_door, { client => serve_control(client, port, state, turn) })
+            })
+         }
+        let gateways = fork { 
+            std.tasks.for_n_unordered(GATEWAY_WORKERS, GATEWAY_WORKERS, { _ =>
+                accept_loop(gateway, gateway_door, { client => serve_gateway(client, state) })
+            })
+         }
+        supervise(state, watcher)
+        token.cancel()
+        std.tasks.Task.join_ok(move controls)
+        std.tasks.Task.join_ok(move gateways)
+    }
+}
+
+priv fn describe(i: InstanceView) -> str {
+    let process = "unknown"
+    if (try i.process.get("status")).ok() is .Some(.Str(status)) { process = status.clone() }
+    "${i.id}\n  $process, served by ${i.target.kind} (${i.target.url})\n  ${i.url}\n"
+}
+
+priv fn print_snapshot(text: str, json: bool) needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let out = "$text\n"
+    if !json {
+        let s = std.json.decode<Snapshot>(text) ?? fail Failure { message: "Upstream sent an answer this version cannot read." }
+        out = ""
+        for r in s.repositories {
+            if r.problem is .Some(p) { out.push("${r.path}: $p\n") }
+            for c in r.checkouts { if c.problem is .Some(p) { out.push("${c.path}: $p\n") } }
+        }
+        for i in s.instances { out.push(describe(i)) }
+        if out.is_empty() { out = "No repositories yet. Add one with: upstream add <directory>\n" }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
+}
+
+priv fn one_operand(o: Options, what: str) -> str fails { Failure } {
+    if o.operands.len() != 1 { fail Failure { message: "upstream ${o.command} needs one $what." } }
+    o.operands[0].clone()
+}
+
+priv fn run(o: Options)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { Failure, std.sys.IoError } {
+    match o.command {
+        "ui" => run_ui(o)?,
+        "info" => std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(RuntimeInfo {})}\n"))?,
+        "--version" => std.sys.Stdio.write_out(std.bytes.of_str("$VERSION\n"))?,
+        "help" | "--help" => std.sys.Stdio.write_out(std.bytes.of_str(USAGE))?,
+        "add" => {
+            let given = one_operand(o, "directory")?
+            let path = std.sys.Fs.resolve(given) ?? fail Failure { message: "There is no directory at $given." }
+            print_snapshot(fetch(o.port, "POST", "/api/repositories", std.json.encode(AddRequest { path }))?, o.json)?
+        },
+        "refresh" => print_snapshot(fetch(o.port, "POST", "/api/refresh", "")?, o.json)?,
+        "status" => print_snapshot(fetch(o.port, "GET", "/api/snapshot", "")?, o.json)?,
+        "start" | "stop" | "restart" => {
+            let id = one_operand(o, "instance id")?
+            let text = fetch(o.port, "POST", "/api/instances/$id/${o.command}", "")?
+            let view = std.json.decode<InstanceView>(text) ?? fail Failure { message: "Upstream sent an answer this version cannot read." }
+            std.sys.Stdio.write_out(std.bytes.of_str(if o.json { "$text\n" } else { describe(view) }))?
+        },
+        "logs" => print_logs(o.port, one_operand(o, "instance id")?, o.follow)?,
+        "shutdown" => { let _ = fetch(o.port, "POST", "/api/shutdown", "")? },
+        _ => fail Failure { message: "Unknown command. Run upstream help for the list." },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(parse_options(std.os.args())?)?
+            0
+        } catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Upstream could not finish: the connection or the output ended.")
+                1
+            },
+        }
+    }
+}

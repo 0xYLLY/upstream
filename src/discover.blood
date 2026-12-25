@@ -1,0 +1,124 @@
+namespace upstream
+
+pub struct Worktree {
+    pub path: str
+    pub branch: Option<str>
+    /// Bare and prunable entries have no files to run a service from.
+    pub has_files: bool
+}
+
+/// Reads `git worktree list --porcelain -z`: NUL ends each attribute, and an empty one ends each record.
+pub fn parse_worktrees(output: str) -> Vec<Worktree> {
+    let found: Vec<Worktree> = []
+    for record in output.split("\0\0") {
+        let tree = Worktree { path: "", branch: .None, has_files: true }
+        for line in record.split("\0") {
+            if line.starts_with("worktree ") {
+                tree.path = line[9..].clone()
+            } else if line.starts_with("branch refs/heads/") {
+                tree.branch = .Some(line[18..].clone())
+            } else if line == "bare" || line == "prunable" || line.starts_with("prunable ") {
+                tree.has_files = false
+            }
+        }
+        if !tree.path.is_empty() { found.push(move tree) }
+    }
+    found
+}
+
+/// Git lists the main worktree first, from any of the repository's worktrees.
+pub fn list_worktrees(path: str) -> Vec<Worktree> needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", path.clone(), "worktree", "list", "--porcelain", "-z"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "Could not run git: $kind" },
+    }
+    if !(out.status is .Code(0)) { fail Problem { message: out.stderr.trim() } }
+    parse_worktrees(out.stdout)
+}
+
+pub struct ScannedCheckout {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub branch: Option<str>
+    pub is_main: bool
+    pub config: Result<Config, Problem>
+}
+
+pub struct Scan {
+    pub id: str
+    pub name: str
+    pub space: Option<str>
+    pub path: str
+    pub checkouts: Vec<ScannedCheckout>
+}
+
+priv fn digest(input: str) -> str { std.text.fmt_hex_u64(std.hash.fnv1a(input) & 0xffff_ffff, 8) }
+
+/// The directory name in an absolute path. Windows paths use either separator.
+priv fn last_part(path: str) -> str {
+    let uniform = if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+    std.path.file_name(uniform) ?? path.clone()
+}
+
+/// Lowercase letters, digits and single hyphens, so the result is safe in a hostname.
+pub fn slug(input: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(input.lower()) {
+        if out.len() >= 20 { break }
+        if c < 128 && std.text.is_ascii_alnum(c) { out.push_byte(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    std.text.trim_matches(out, "-")
+}
+
+/// Depends only on the checkout's location and the service's name, so the URL survives restarts.
+pub fn instance_id(service: str, checkout_name: str, checkout_id: str) -> str {
+    let id = ""
+    for part in [slug(service), slug(checkout_name)] {
+        if !part.is_empty() { id.push("$part-") }
+    }
+    id.push(digest("$checkout_id\0$service"))
+    id
+}
+
+priv fn read_config(checkout: str) -> Config needs { std.sys.Fs } fails { Problem } {
+    let source = try { std.sys.Fs.read_text(std.path.join(checkout, "upstream.yaml"))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail bad("the file is missing"),
+        std.sys.IoError { kind, .. } => fail bad("$kind"),
+        std.Malformed { .. } => fail bad("the file is not UTF-8"),
+    }
+    parse_config(source)?
+}
+
+pub fn scan_repository(path: str) -> Scan needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let trees = list_worktrees(path)?
+    if trees.is_empty() { fail Problem { message: "Git lists no worktrees for $path" } }
+    let checkouts: Vec<ScannedCheckout> = []
+    for i in 0..trees.len() {
+        if !trees[i].has_files { continue }
+        let full = std.sys.Fs.resolve(trees[i].path) ?? trees[i].path.clone()
+        let identity = if std.os.target() is .Windows { full.lower() } else { full.clone() }
+        checkouts.push(ScannedCheckout {
+            id: digest(identity),
+            name: last_part(full),
+            branch: trees[i].branch.clone(),
+            is_main: i == 0,
+            config: try read_config(full),
+            path: full,
+        })
+    }
+    let main_path = std.sys.Fs.resolve(trees[0].path) ?? trees[0].path.clone()
+    let identity = if std.os.target() is .Windows { main_path.lower() } else { main_path.clone() }
+    let name = last_part(main_path)
+    let space: Option<str> = .None
+    for c in checkouts {
+        if c.config is .Ok(config) {
+            name = config.name.clone()
+            space = config.space.clone()
+            break
+        }
+    }
+    Scan { id: digest(identity), name, space, path: main_path, checkouts }
+}

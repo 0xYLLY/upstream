@@ -1,0 +1,102 @@
+namespace upstream
+
+/// `Overlap` starts a replacement without waiting. `StaleReady` forgets which process was ready.
+@derive(Copy, Eq)
+enum Variant { Real, Overlap, StaleReady }
+
+@derive(Copy)
+struct LifecycleModel { variant: Variant }
+
+/// A slot together with the processes that exist. 0 stands for no process.
+@derive(Copy, Eq, Ord, Hash)
+struct World {
+    slot: Slot = Slot {}
+    spawned: u64 = 0
+    process: u64 = 0
+    second: u64 = 0
+    accepts: bool = false
+    /// A probe saw this run accept a connection, but the slot has not heard of it yet.
+    ready_report: u64 = 0
+}
+
+@derive(Copy, Eq, Ord, Hash)
+enum Action { Start, Stop, Restart, Spawn, Accept, ReportReady, End }
+
+priv const MAX_RUNS: u64 = 4
+
+impl verify.Model<World, Action> for LifecycleModel {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World {}) }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Action>) {
+        out.push(.Stop)
+        if w.slot.run < MAX_RUNS {
+            out.push(.Start)
+            out.push(.Restart)
+        }
+        if w.slot.status == Status.Starting && w.spawned < w.slot.run { out.push(.Spawn) }
+        if w.process != 0 && !w.accepts { out.push(.Accept) }
+        if w.ready_report != 0 { out.push(.ReportReady) }
+        if w.process != 0 { out.push(.End) }
+    }
+
+    fn step(m: Self, w: World, a: Action) -> Option<World> {
+        let next = w
+        match a {
+            .Start => next.slot.apply(.Start),
+            .Stop => next.slot.apply(.Stop),
+            .Restart => if m.variant == Variant.Overlap && w.slot.status == Status.Running { next.slot = Slot { status: .Starting, run: w.slot.run + 1 } } else { next.slot.apply(.Restart) },
+            .Spawn => {
+                next.spawned = w.slot.run
+                if w.process == 0 { next.process = w.slot.run } else { next.second = w.slot.run }
+            },
+            .Accept => {
+                next.accepts = true
+                next.ready_report = w.process
+            },
+            .ReportReady => {
+                next.ready_report = 0
+                next.slot.apply(.Ready(if m.variant == Variant.StaleReady { w.slot.run } else { w.ready_report }))
+            },
+            .End => {
+                next.process = 0
+                next.accepts = false
+                next.slot.apply(.Ended(w.process))
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.second != 0 { broken.push(verify.FailureId.invariant("spawn", verify.FailureKind.Custom("two processes at once"))) }
+        if w.slot.is_local() && !(w.process == w.slot.run && w.accepts) {
+            broken.push(verify.FailureId.invariant("route", verify.FailureKind.Custom("local without a ready process")))
+        }
+    }
+}
+
+impl verify.Named<Action> for LifecycleModel {
+    fn action_name(_m: Self, a: Action) -> str {
+        match a {
+            .Start => "start",
+            .Stop => "stop",
+            .Restart => "restart",
+            .Spawn => "spawn",
+            .Accept => "accept",
+            .ReportReady => "report ready",
+            .End => "end",
+        }
+    }
+}
+
+priv fn verdict(variant: Variant) -> verify.Proof<Action> {
+    verify.spec<LifecycleModel, World, Action>(LifecycleModel { variant }).try_explore(.{ name: "lifecycle" }).verdict
+}
+
+test "a replacement never overlaps the old process or inherits its readiness" {
+    assert verdict(.Real) is verify.Proof.Proved { .. }
+}
+
+test "the model catches an overlap and a stale readiness report" {
+    assert verdict(.Overlap) is verify.Proof.Violated { .. }
+    assert verdict(.StaleReady) is verify.Proof.Violated { .. }
+}

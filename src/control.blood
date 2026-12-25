@@ -1,0 +1,269 @@
+namespace upstream
+
+priv const MAX_BODY_BYTES: u64 = 65_536
+priv const STREAM_SLICE_NS: u64 = 60_000_000
+/// A comment this often lets both ends notice a dead connection.
+priv const KEEP_ALIVE_NS: u64 = 15_000_000_000
+/// A command waits this long for the supervisor before it answers with what it sees.
+priv const COMMAND_WAIT_NS: u64 = 15_000_000_000
+
+@derive(std.Json)
+struct ApiError {
+    @std.Json(rename: "_tag")
+    tag: str
+    message: str
+}
+
+@derive(std.Json)
+pub struct AddRequest { pub path: str }
+
+/// Git runs outside the state lock. This one keeps two scans from finishing out of order.
+@derive(Copy)
+pub struct ScanTurn { pub scans: u64 = 0 }
+
+priv fn send_error(client: std.os.Fd, status: u16, tag: str, message: str) needs { std.sys.Net } {
+    respond(client, status, "application/json", "", std.json.encode(ApiError { tag: tag.clone(), message: message.clone() }))
+}
+
+priv const PAGE_HEADERS: str =
+    "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
+
+/// Refuses requests that another website could have caused. The Host check stops a foreign name
+/// that resolves to loopback, and the other two stop cross-site requests from a browser.
+pub fn allowed(host: str, origin: Option<str>, site: Option<str>, port: u16, page: bool) -> bool {
+    if host != "localhost:$port" && host != "127.0.0.1:$port" { return false }
+    if page { return true }
+    if origin is .Some(o) { if o != "http://$host" { return false } }
+    if site is .Some(s) { if s != "same-origin" && s != "none" { return false } }
+    true
+}
+
+pub fn add_repository(path: str, state: std.sync.Mutex<State>, turn: std.sync.Mutex<ScanTurn>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Problem } {
+    turn.with { mut t =>
+        t.scans += 1
+        let scan = scan_repository(path)?
+        state.with { mut s => s.merge(scan) }
+    }
+}
+
+priv fn refresh_all(state: std.sync.Mutex<State>, turn: std.sync.Mutex<ScanTurn>) needs { std.sys.Fs, std.sys.Process } {
+    let paths = state.with { mut s => [r.path.clone() for r in s.repositories] }
+    for path in paths {
+        try { add_repository(path, state, turn)? } catch {
+            Problem { message } => state.with { mut s =>
+                for r in mut s.repositories {
+                    if r.path == path { r.problem = .Some(message.clone()) }
+                }
+                s.version += 1
+            },
+        }
+    }
+}
+
+/// Returns true when the client has gone. Otherwise takes `STREAM_SLICE_NS`.
+priv fn gone(client: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let ready = wait_readable(client, STREAM_SLICE_NS) ?? return true
+    if !ready { return std.tasks.scope_cancelled() }
+    let ignored = std.bytes.Bytes.new()
+    (std.sys.Net.recv_upto(client, mut ignored, 1024) ?? 0) == 0
+}
+
+priv fn start_stream(client: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(head))?
+}
+
+priv fn stream_changes(client: std.os.Fd, state: std.sync.Mutex<State>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    start_stream(client)?
+    let seen: Option<u64> = .None
+    let last = std.sys.Clock.now()
+    while true {
+        let next: Option<Snapshot> = state.with { mut s =>
+            if seen == .Some(s.version) { .None } else {
+                seen = .Some(s.version)
+                .Some(s.snapshot())
+            }
+        }
+        if next is .Some(snapshot) {
+            std.sys.Net.send(client, std.bytes.of_str("data: ${std.json.encode(snapshot)}\n\n"))?
+            last = std.sys.Clock.now()
+        } else if std.sys.Clock.now() - last > KEEP_ALIVE_NS {
+            std.sys.Net.send(client, std.bytes.of_str(": keep-alive\n\n"))?
+            last = std.sys.Clock.now()
+        }
+        if gone(client) { break }
+    }
+}
+
+priv fn stream_logs(client: std.os.Fd, id: str, follow: bool, state: std.sync.Mutex<State>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    start_stream(client)?
+    let sent: u64 = 0
+    let last = std.sys.Clock.now()
+    while true {
+        let lines: Vec<LogLine> = state.with { mut s =>
+            if s.index_of(id) is .Some(n) {
+                [l.clone() for l in s.instances[n].logs if l.sequence > sent]
+            } else { [] }
+        }
+        if !lines.is_empty() {
+            let out = std.bytes.Bytes.new()
+            for l in lines {
+                out.push_str("data: ${std.json.encode(l)}\n\n")
+                sent = l.sequence
+            }
+            std.sys.Net.send(client, out)?
+            last = std.sys.Clock.now()
+        } else if std.sys.Clock.now() - last > KEEP_ALIVE_NS {
+            std.sys.Net.send(client, std.bytes.of_str(": keep-alive\n\n"))?
+            last = std.sys.Clock.now()
+        }
+        if !follow || gone(client) { break }
+    }
+}
+
+priv enum Outcome { Missing, Closing, Failed(str), Done(InstanceView) }
+
+/// Applies a command, then waits until the supervisor has acted on it.
+priv fn command(id: str, event: Event, state: std.sync.Mutex<State>) -> Outcome needs { std.sys.Clock } {
+    let stops = event is .Stop
+    let refused: Option<Outcome> = state.with { mut s =>
+        if s.index_of(id) is .None { .Some(.Missing) }
+        else if s.closing && !stops { .Some(.Closing) }
+        else {
+            s.apply(id, event)
+            .None
+        }
+    }
+    if refused is .Some(outcome) { return outcome }
+    let deadline = std.sys.Clock.now() + COMMAND_WAIT_NS
+    while true {
+        let late = std.sys.Clock.now() >= deadline
+        let outcome: Option<Outcome> = state.with { mut s =>
+            let .Some(n) = s.index_of(id) else { return .Some(.Missing) }
+            let i = s.instances[n].clone()
+            let settled = i.slot.status != Status.Stopping && (stops || i.spawned == i.slot.run)
+            if !settled && !late { return .None }
+            if !stops && i.slot.status == Status.Exited && i.exit_code is .None && !i.logs.is_empty() {
+                return .Some(.Failed(i.logs[i.logs.len() - 1].text.clone()))
+            }
+            .Some(.Done(i.view(s.gateway_port)))
+        }
+        if outcome is .Some(done) { return done }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    .Missing
+}
+
+priv fn answer_command(client: std.os.Fd, id: str, action: str, state: std.sync.Mutex<State>) needs { std.sys.Net, std.sys.Clock } {
+    let event: Event = match action {
+        "start" => .Start,
+        "stop" => .Stop,
+        "restart" => .Restart,
+        _ => {
+            send_error(client, 404, "NotFound", "There is no action named $action.")
+            return
+        },
+    }
+    match command(id, event, state) {
+        .Missing => send_error(client, 404, "InstanceNotFound", "No instance has the id $id."),
+        .Closing => send_error(client, 503, "Closing", "Upstream is shutting down."),
+        .Failed(message) => send_error(client, 500, "StartError", message),
+        .Done(view) => respond(client, 200, "application/json", "", std.json.encode(view)),
+    }
+}
+
+priv fn read_body(client: std.os.Fd, mut rx: std.bytes.Bytes, end: u64, len: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError } {
+    while rx.len() < end + len {
+        if !wait_readable(client, 5_000_000_000)? || std.sys.Net.recv_upto(client, mut rx, 65_536)? == 0 { return .None }
+    }
+    let text = std.text.from_utf8_slice(rx.view_range(end, end + len)) ?? return .None
+    .Some(text.clone())
+}
+
+pub fn serve_control(client: std.os.Fd, port: u16, state: std.sync.Mutex<State>, turn: std.sync.Mutex<ScanTurn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let rx = std.bytes.Bytes.new()
+    try {
+        let .Some(end) = read_request_head(client, mut rx)? else { return }
+        let head = http.parse_head(rx, end, http.ConnLimits { max_head: 65_536, max_headers: 256, max_body: MAX_BODY_BYTES })?
+        let path = http.path(rx, head).clone()
+        let get = head.method == http.Method.Get
+        let post = head.method == http.Method.Post
+        let host = header_text(rx, head, "host") ?? ""
+        if !allowed(host, header_text(rx, head, "origin"), header_text(rx, head, "sec-fetch-site"), port, get && path == "/") {
+            send_error(client, 403, "Forbidden", "Upstream answers only its own dashboard and command line.")
+            return
+        }
+        if !get && !post {
+            send_error(client, 405, "MethodNotAllowed", "Use GET or POST.")
+            return
+        }
+        if head.chunked || head.content_length > MAX_BODY_BYTES {
+            send_error(client, 413, "BodyTooLarge", "Send at most 64 KiB with a Content-Length.")
+            return
+        }
+        let .Some(body) = read_body(client, mut rx, end, head.content_length)? else { return }
+        let parts = [part.clone() for part in path.split("/")]
+        if get && path == "/" { respond(client, 200, "text/html; charset=utf-8", PAGE_HEADERS, PAGE_HTML) }
+        else if get && path == "/app.js" { respond(client, 200, "text/javascript; charset=utf-8", PAGE_HEADERS, PAGE_JS) }
+        else if get && path == "/app.css" { respond(client, 200, "text/css; charset=utf-8", PAGE_HEADERS, PAGE_CSS) }
+        else if get && path == "/api/snapshot" { send_snapshot(client, state) }
+        else if get && path == "/api/changes" { stream_changes(client, state)? }
+        else if post && path == "/api/refresh" {
+            refresh_all(state, turn)
+            send_snapshot(client, state)
+        }
+        else if post && path == "/api/repositories" {
+            let request: AddRequest = std.json.decode<AddRequest>(body) ?? AddRequest { path: "" }
+            if request.path.is_empty() {
+                send_error(client, 400, "BadRequest", "Send a JSON object with a path.")
+                return
+            }
+            try {
+                add_repository(request.path, state, turn)?
+                send_snapshot(client, state)
+            } catch { Problem { message } => send_error(client, 422, "RepositoryError", message) }
+        }
+        else if post && path == "/api/shutdown" {
+            respond(client, 204, "", "", "")
+            close_all(state)
+        }
+        else if parts.len() == 5 && parts[1] == "api" && parts[2] == "instances" && post {
+            answer_command(client, parts[3], parts[4], state)
+        }
+        else if parts.len() == 5 && parts[1] == "api" && parts[2] == "instances" && parts[4] == "logs" && get {
+            let known = state.with { mut s => s.index_of(parts[3]) is .Some(_) }
+            if known {
+                stream_logs(client, parts[3], http.query_text(rx, head).contains("follow=true"), state)?
+            } else {
+                send_error(client, 404, "InstanceNotFound", "No instance has the id ${parts[3]}.")
+            }
+        }
+        else { send_error(client, 404, "NotFound", "There is nothing at $path.") }
+    } catch {
+        http.Rejected { status, .. } => send_error(client, status, "BadRequest", "Upstream cannot read this request."),
+        // The client left, so nobody can read an answer.
+        std.sys.IoError { .. } => return,
+    }
+}
+
+priv fn send_snapshot(client: std.os.Fd, state: std.sync.Mutex<State>) needs { std.sys.Net } {
+    respond(client, 200, "application/json", "", std.json.encode(state.with { mut s => s.snapshot() }))
+}
+
+/// Stops every process and accepts no new ones. The supervisor reports when none is left.
+pub fn close_all(state: std.sync.Mutex<State>) {
+    state.with { mut s =>
+        s.closing = true
+        for i in mut s.instances { i.slot.apply(.Stop) }
+        s.version += 1
+    }
+}

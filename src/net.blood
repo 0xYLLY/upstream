@@ -1,0 +1,93 @@
+namespace upstream
+
+priv const MAX_HEAD_BYTES: u64 = 65_536
+priv const READ_BYTES: u64 = 65_536
+priv const POLL_SLICE_NS: u64 = 250_000_000
+/// Browsers open connections they may never use. One of those gives its worker back after this.
+priv const HEAD_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Waits for bytes or the end of the stream, whichever comes first.
+priv fn wait_readable(fd: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, .of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))? > 0
+}
+
+/// Reads one request head from a client. `None` means the client went away or took too long.
+priv fn read_request_head(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.Rejected } {
+    let deadline = std.sys.Clock.now() + HEAD_TIMEOUT_NS
+    let scanned: u64 = 0
+    while true {
+        if (try http.scan_head(rx, mut scanned)).ok() is .Some(end) { return .Some(end) }
+        if rx.len() >= MAX_HEAD_BYTES { fail http.Rejected { status: 431, at: rx.len() } }
+        if !wait_readable(fd, POLL_SLICE_NS)? {
+            if std.sys.Clock.now() >= deadline || std.tasks.scope_cancelled() { return .None }
+            continue
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, READ_BYTES)? == 0 { return .None }
+    }
+    .None
+}
+
+priv const HEAD_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 256, max_body: 0 }
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span = http.header(rx, head, name) ?? return .None
+    let text = std.text.from_utf8_slice(rx[span.off..span.off + span.len]) ?? return .None
+    .Some(text.clone())
+}
+
+/// Only the worker that holds this waits at the listener. If more did, a connection would wake them
+/// all, and those that lost the race would block in an accept that cancelling does not end.
+@derive(Copy)
+struct Door { accepted: u64 = 0 }
+
+/// Runs `serve` for one connection after another until the scope is cancelled.
+priv fn accept_loop(listener: std.os.Fd, door: std.sync.Mutex<Door>, serve: std.os.Fd -> () from { serve })
+    needs { std.sys.Net, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let next = door.with { mut d =>
+            d.accepted += 1
+            try std.sys.Net.accept(listener)
+        }
+        match move next {
+            .Ok(client) => {
+                serve(client)
+                std.sys.Net.close_quiet(move client)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }),
+        }
+    }
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        422 => "Unprocessable Content",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+/// Answers and ends the connection. `headers` holds whole lines, each with its line ending.
+priv fn respond(fd: std.os.Fd, status: u16, content_type: str, headers: str, body: str) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nConnection: close\r\n$headers")
+    if status != 204 { tx.push_str("Content-Type: $content_type\r\nContent-Length: ${body.len()}\r\n") }
+    tx.push_str("\r\n")
+    tx.push_str(body)
+    std.sys.Net.send(fd, tx) ?? ()
+    std.sys.Net.shutdown_write(fd) ?? ()
+}

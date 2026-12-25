@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            archive: blood-0.0.23-linux-x86_64.tar.gz
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            bin: .
+            executable: dist/upstream
+          - os: windows-2022
+            archive: blood-0.0.23-windows-x86_64.zip
+            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+            bin: bin
+            executable: dist/upstream.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install the pinned compiler
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.23/${{ matrix.archive }}"
+          echo "${{ matrix.sha256 }}  ${{ matrix.archive }}" | sha256sum -c -
+          mkdir blood
+          case "${{ matrix.archive }}" in
+            *.zip) unzip -q "${{ matrix.archive }}" -d blood ;;
+            *) tar -xzf "${{ matrix.archive }}" -C blood ;;
+          esac
+          cd "blood/${{ matrix.bin }}"
+          if [ "$RUNNER_OS" = Windows ]; then pwd -W; else pwd; fi >> "$GITHUB_PATH"
+      - run: blood --version && clang --version
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: mkdir -p dist && blood build upstream.main -o ${{ matrix.executable }}
+      - run: node --test tests/acceptance.test.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: upstream-${{ runner.os }}
+          path: ${{ matrix.executable }}
