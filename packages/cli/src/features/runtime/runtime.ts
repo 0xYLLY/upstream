@@ -2,13 +2,12 @@ import { Context, Effect, Exit, Layer, Scope, Semaphore, Stream, SubscriptionRef
 import type { FileSystem, Path } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 
-import { InstanceNotFound, PROTOCOL_VERSION } from "@upstreamhq/contracts";
+import { InstanceNotFound, PROTOCOL_VERSION, RepositoryError } from "@upstreamhq/contracts";
 import type {
 	Checkout,
 	Group,
 	Instance,
 	LogEntry,
-	RepositoryError,
 	Snapshot,
 	StartError,
 } from "@upstreamhq/contracts";
@@ -139,6 +138,7 @@ export class Runtime extends Context.Service<
 				instances.delete(instance.id);
 				yield* routes.unregister(gateway.hostnameOf(instance.id));
 				yield* Scope.close(instance.scope, Exit.void);
+				yield* gateway.withdraw(instance.id);
 			});
 
 			const putInstance = Effect.fnUntraced(function* (
@@ -170,8 +170,6 @@ export class Runtime extends Context.Service<
 						? { ...checkout, config: known.config }
 						: checkout;
 				});
-				repositories.set(discovered.id, { ...discovered, checkouts, problem: null });
-
 				const definitions = checkouts.flatMap((checkout) => {
 					const { config } = checkout;
 					if (config === null) return [];
@@ -185,6 +183,11 @@ export class Runtime extends Context.Service<
 					}));
 				});
 				const currentIds = new Set(definitions.map(({ id }) => id));
+				// First, because a failure must leave the repository as it was.
+				yield* gateway
+					.publish([...currentIds])
+					.pipe(Effect.mapError(({ message }) => new RepositoryError({ message })));
+				repositories.set(discovered.id, { ...discovered, checkouts, problem: null });
 				const removed = [...instances.values()].filter(
 					({ id, repositoryId }) => repositoryId === discovered.id && !currentIds.has(id),
 				);

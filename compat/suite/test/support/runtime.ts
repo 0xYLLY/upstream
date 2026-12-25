@@ -9,22 +9,21 @@ import { HttpApiClient } from "effect/http-api";
 import { ControlApi } from "@upstreamhq/contracts";
 import type { Instance, Snapshot } from "@upstreamhq/contracts";
 import { spawnExecutable } from "./executable";
+import type { Environment } from "./executable";
 
 const decodeReadyLine = Schema.decodeUnknownEffect(
 	Schema.fromJsonString(Schema.Struct({ url: Schema.String, port: Schema.Int })),
 );
 
 /** Starts `upstream ui` on free ports. The scope kills it if the test does not shut it down. */
-export const startRuntime = Effect.fnUntraced(function* (repositories: readonly string[]) {
-	const handle = yield* spawnExecutable([
-		"ui",
-		...repositories,
-		"--port",
-		"0",
-		"--gateway-port",
-		"0",
-		"--json",
-	]);
+export const startRuntime = Effect.fnUntraced(function* (
+	repositories: readonly string[],
+	environment?: Environment,
+) {
+	const handle = yield* spawnExecutable(
+		["ui", ...repositories, "--port", "0", "--gateway-port", "0", "--json"],
+		environment,
+	);
 	yield* handle.stderr.pipe(
 		Stream.decodeText(),
 		Stream.runForEach((text) => Effect.logError(text)),
@@ -41,6 +40,8 @@ export const startRuntime = Effect.fnUntraced(function* (repositories: readonly 
 	return {
 		port,
 		client,
+		pid: handle.pid,
+		exitCode: handle.exitCode,
 		/** Resolves once the runtime has stopped its processes and exited. */
 		shutdown: client.runtime.shutdown().pipe(Effect.andThen(handle.exitCode)),
 	};

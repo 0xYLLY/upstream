@@ -1,4 +1,4 @@
-import { Config, Effect, FileSystem, Option, Path, Schema, Stream } from "effect";
+import { Config, Effect, FileSystem, Option, Path, Schedule, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const CliManifestSchema = Schema.fromJsonString(
@@ -27,13 +27,41 @@ const resolveExecutable = Effect.gen(function* () {
 	return yield* resolveWorkspaceCli;
 });
 
-/** Runs in an empty temporary directory, so relative executable paths do not resolve. */
-export const spawnExecutable = Effect.fnUntraced(function* (args: readonly string[]) {
+export type Environment = Record<string, string>;
+
+/** On Windows, a killed process can hold its working directory for a moment. */
+const makeWorkingDirectory = Effect.gen(function* () {
 	const fs = yield* FileSystem.FileSystem;
+	return yield* Effect.acquireRelease(
+		fs.makeTempDirectory({ prefix: "upstream-compat-" }),
+		(directory) =>
+			fs
+				.remove(directory, { recursive: true, force: true })
+				.pipe(
+					Effect.retry({ times: 20, schedule: Schedule.spaced("100 millis") }),
+					Effect.orDie,
+				),
+	);
+});
+
+/**
+ * Runs in an empty temporary directory, so relative executable paths do not resolve. The
+ * executable also keeps its own temporary files there, because a killed one leaves them behind.
+ */
+export const spawnExecutable = Effect.fnUntraced(function* (
+	args: readonly string[],
+	env: Environment = {},
+) {
 	const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 	const { command, prefix } = yield* resolveExecutable;
-	const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "upstream-compat-" });
-	return yield* spawner.spawn(ChildProcess.make(command, [...prefix, ...args], { cwd }));
+	const cwd = yield* makeWorkingDirectory;
+	return yield* spawner.spawn(
+		ChildProcess.make(command, [...prefix, ...args], {
+			cwd,
+			env: { TMPDIR: cwd, TEMP: cwd, TMP: cwd, ...env },
+			extendEnv: true,
+		}),
+	);
 });
 
 export const runExecutable = Effect.fnUntraced(function* (args: readonly string[]) {

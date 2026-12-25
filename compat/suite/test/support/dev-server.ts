@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import type { IncomingHttpHeaders } from "node:http";
 import type { Socket } from "node:net";
 
 import { Effect } from "effect";
@@ -9,11 +10,13 @@ import { Effect } from "effect";
  */
 export const startDevServer = Effect.fnUntraced(function* (hostname = "127.0.0.1") {
 	const requests: string[] = [];
+	const headers: IncomingHttpHeaders[] = [];
 	const sockets = new Set<Socket>();
 	let host = "";
 
 	const server = createServer((request, response) => {
 		requests.push(`${request.method} ${request.url}`);
+		headers.push(request.headers);
 		if (request.url === "/redirect")
 			response.writeHead(302, { location: `http://${host}/landing?a=1` });
 		if (request.url === "/relative-redirect") response.writeHead(302, { location: "landing" });
@@ -27,6 +30,7 @@ export const startDevServer = Effect.fnUntraced(function* (hostname = "127.0.0.1
 	});
 	server.on("upgrade", (request, socket) => {
 		requests.push(`UPGRADE ${request.url}`);
+		headers.push(request.headers);
 		if (request.url === "/silent") return;
 		socket.write(
 			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\ndev",
@@ -49,5 +53,5 @@ export const startDevServer = Effect.fnUntraced(function* (hostname = "127.0.0.1
 	if (typeof address !== "object" || address === null)
 		return yield* Effect.die("The dev server has no port");
 	host = `${hostname.includes(":") ? `[${hostname}]` : hostname}:${address.port}`;
-	return { host, url: `http://${host}`, requests };
+	return { host, url: `http://${host}`, requests, headers };
 });

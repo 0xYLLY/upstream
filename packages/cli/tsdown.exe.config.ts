@@ -1,8 +1,9 @@
 import { globSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 
 import { defineConfig } from "tsdown";
 
+import { portlessFiles } from "./portless-files.ts";
 import base from "./tsdown.config.ts";
 
 const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
@@ -22,14 +23,15 @@ export default defineConfig({
 		fileName: "upstream",
 		outDir: "dist",
 		seaConfig: {
-			// The bundle finds the dashboard through `import.meta.url`, as it does on disk.
+			// The bundle finds these files through `import.meta.url`, as it does on disk.
 			useVfs: true,
-			assets: Object.fromEntries(
-				files.map((file) => [
+			assets: Object.fromEntries([
+				...files.map((file) => [
 					`dashboard/${relative(dashboard, file).replaceAll(sep, "/")}`,
 					file,
 				]),
-			),
+				...portlessFiles.map((file) => [`portless/${basename(file)}`, file]),
+			]),
 		},
 	},
 });

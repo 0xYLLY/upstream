@@ -6,17 +6,21 @@ import { LocalPorts, PortError } from "../../features/instances";
 
 const LOOPBACK_ADDRESSES = ["127.0.0.1", "::1"];
 
-const findFreePort = Effect.callback<number, PortError>((resume) => {
-	const server = createServer();
-	server.once("error", (error) =>
-		resume(Effect.fail(new PortError({ message: `No free port: ${error.message}` }))),
-	);
-	server.listen(0, "127.0.0.1", () => {
-		const address = server.address();
-		const port = typeof address === "object" && address !== null ? address.port : 0;
-		server.close(() => resume(Effect.succeed(port)));
+/** Checks that the port can be bound, and picks a free one for port 0. The port is free again after. */
+export const bindOnce = (requested: number) =>
+	Effect.callback<number, Error>((resume) => {
+		const server = createServer();
+		server.once("error", (error) => resume(Effect.fail(error)));
+		server.listen(requested, "127.0.0.1", () => {
+			const address = server.address();
+			const port = typeof address === "object" && address !== null ? address.port : 0;
+			server.close(() => resume(Effect.succeed(port)));
+		});
 	});
-});
+
+const findFreePort = bindOnce(0).pipe(
+	Effect.mapError((error) => new PortError({ message: `No free port: ${error.message}` })),
+);
 
 const accepts = (host: string, port: number) =>
 	Effect.callback<boolean>((resume) => {

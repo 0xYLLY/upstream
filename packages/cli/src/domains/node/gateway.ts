@@ -9,6 +9,7 @@ import type { ProxyServerOptions } from "httpxy";
 
 import type { RouteTarget } from "@upstreamhq/contracts";
 import { Gateway, RouteTable, TARGET_HEADER } from "../../features/routing";
+import { startPortless } from "./portless";
 
 type Options = { port: number };
 
@@ -33,7 +34,6 @@ const proxyOptionsFor = (target: RouteTarget): ProxyServerOptions =>
 				target: toProxyTarget(target.url),
 				// A pooled connection could belong to a process that has since been replaced.
 				agent: false,
-				xfwd: true,
 			}
 		: {
 				target: toProxyTarget(target.url),
@@ -55,6 +55,9 @@ const rewriteLocation = (location: string, fallback: string, host: string) => {
 	return url.href;
 };
 
+// Portless adds these. They describe this computer, not an address that dev could use.
+const FORWARDED_HEADERS = ["for", "host", "port", "proto"].map((name) => `x-forwarded-${name}`);
+
 const describeFailure = (target: RouteTarget) =>
 	target.kind === "local"
 		? "The local process did not answer. The request was not sent to the dev target.\n"
@@ -65,8 +68,14 @@ export const layerGateway = ({ port }: Options) =>
 		Gateway,
 		Effect.gen(function* () {
 			const routes = yield* RouteTable;
-			const findTarget = (request: IncomingMessage) =>
-				Option.getOrUndefined(Effect.runSync(routes.lookup(hostnameOf(request))));
+			const findTarget = (request: IncomingMessage) => {
+				const target = Option.getOrUndefined(
+					Effect.runSync(routes.lookup(hostnameOf(request))),
+				);
+				if (target?.kind === "dev")
+					for (const name of FORWARDED_HEADERS) delete request.headers[name];
+				return target;
+			};
 
 			const proxy = createProxyServer();
 			const fallbacks = new WeakMap<IncomingMessage, string>();
@@ -78,8 +87,7 @@ export const layerGateway = ({ port }: Options) =>
 				if (fallback !== undefined && location !== undefined && host !== undefined)
 					response.headers.location = rewriteLocation(location, fallback, host);
 				delete response.headers[TARGET_HEADER];
-				// This header describes the connection to the target, not the one to the client.
-				delete response.headers.connection;
+				response.headers.connection = "close";
 			});
 			proxy.on("proxyReqWs", (outgoing, _request, client) => {
 				// httpxy leaves the target connection open when the client closes without an error.
@@ -99,6 +107,8 @@ export const layerGateway = ({ port }: Options) =>
 
 			// Each request picks its target once. A failure is reported, never sent elsewhere.
 			server.on("request", (request, response) => {
+				// Portless repeats a GET that fails on a reused connection.
+				response.shouldKeepAlive = false;
 				const target = findTarget(request);
 				if (target === undefined) {
 					response.writeHead(404, { "content-type": "text/plain" });
@@ -134,7 +144,7 @@ export const layerGateway = ({ port }: Options) =>
 					server.once("error", (cause) =>
 						resume(Effect.fail(new HttpServerError.ServeError({ cause }))),
 					);
-					server.listen(port, "127.0.0.1", () => resume(Effect.void));
+					server.listen(0, "127.0.0.1", () => resume(Effect.void));
 				}),
 				() =>
 					Effect.callback<void>((resume) => {
@@ -143,11 +153,15 @@ export const layerGateway = ({ port }: Options) =>
 					}),
 			);
 			const address = server.address();
-			const boundPort = typeof address === "object" && address !== null ? address.port : port;
+			const targetPort = typeof address === "object" && address !== null ? address.port : 0;
+			const portless = yield* startPortless({ port, targetPort });
 
 			return Gateway.of({
 				hostnameOf: (instanceId) => `${instanceId}.localhost`,
-				urlOf: (instanceId) => `http://${instanceId}.localhost:${boundPort}`,
+				urlOf: (instanceId) => `http://${instanceId}.localhost:${portless.port}`,
+				publish: portless.publish,
+				withdraw: portless.withdraw,
+				failure: portless.failure,
 			});
 		}),
 	);
