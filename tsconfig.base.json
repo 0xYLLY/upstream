@@ -1,0 +1,19 @@
+{
+	"compilerOptions": {
+		"customConditions": ["@upstreamhq/dev.src"],
+		"target": "ES2024",
+		"lib": ["ES2024"],
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"moduleDetection": "force",
+		"types": [],
+		"noEmit": true,
+		"strict": true,
+		"verbatimModuleSyntax": true,
+		"erasableSyntaxOnly": true,
+		"noUncheckedIndexedAccess": true,
+		"noImplicitOverride": true,
+		"noFallthroughCasesInSwitch": true,
+		"skipLibCheck": true
+	}
+}
