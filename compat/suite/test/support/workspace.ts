@@ -14,7 +14,7 @@ const GIT_SETTINGS = [
 	"core.hooksPath=/dev/null",
 ];
 
-const git = Effect.fnUntraced(function* (cwd: string, args: readonly string[]) {
+export const git = Effect.fnUntraced(function* (cwd: string, args: readonly string[]) {
 	const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 	const exitCode = yield* spawner.exitCode(
 		ChildProcess.make("git", [...GIT_SETTINGS, ...args], { cwd }),

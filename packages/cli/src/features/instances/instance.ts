@@ -1,7 +1,7 @@
 import { Effect, Exit, Fiber, Option, Schedule, Scope, Semaphore, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { StartError } from "@upstreamhq/contracts";
+import { ConfigurationError, StartError } from "@upstreamhq/contracts";
 import type { LogEntry, ProcessState, RouteTarget } from "@upstreamhq/contracts";
 import { LocalPorts } from "./local-ports";
 import { makeLogBuffer } from "./log-buffer";
@@ -20,6 +20,8 @@ type Run = {
 
 type Options = {
 	definition: InstanceDefinition;
+	/** While this yields a reason, starts and restarts fail and leave the process alone. */
+	configurationProblem: Effect.Effect<string | null>;
 	onChange: Effect.Effect<void>;
 };
 
@@ -105,6 +107,14 @@ export const makeInstance = Effect.fnUntraced(function* (options: Options) {
 		yield* lifecycle.withPermit(releaseRun(finished));
 	});
 
+	const requireConfiguration = Effect.gen(function* () {
+		const problem = yield* options.configurationProblem;
+		if (problem === null) return;
+		return yield* new ConfigurationError({
+			message: `Cannot start with an old configuration. Fix this, then refresh: ${problem}`,
+		});
+	});
+
 	const startUnlocked = Effect.gen(function* () {
 		if (state.status === "starting" || state.status === "running") return;
 		if (run !== null) yield* releaseRun(run);
@@ -161,10 +171,12 @@ export const makeInstance = Effect.fnUntraced(function* (options: Options) {
 	});
 
 	return {
-		start: lifecycle.withPermit(startUnlocked).pipe(Effect.uninterruptible),
+		start: lifecycle
+			.withPermit(Effect.andThen(requireConfiguration, startUnlocked))
+			.pipe(Effect.uninterruptible),
 		stop: lifecycle.withPermit(stopUnlocked).pipe(Effect.uninterruptible),
 		restart: lifecycle
-			.withPermit(Effect.andThen(stopUnlocked, startUnlocked))
+			.withPermit(Effect.all([requireConfiguration, stopUnlocked, startUnlocked]))
 			.pipe(Effect.uninterruptible),
 		/** A running process keeps its old command until it restarts. */
 		redefine: (next: InstanceDefinition) =>

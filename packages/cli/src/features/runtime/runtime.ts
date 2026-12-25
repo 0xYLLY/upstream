@@ -2,13 +2,13 @@ import { Context, Effect, Exit, Layer, Scope, Semaphore, Stream, SubscriptionRef
 import type { FileSystem, Path } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 
-import { InstanceNotFound, PROTOCOL_VERSION } from "@upstreamhq/contracts";
+import { InstanceNotFound, PROTOCOL_VERSION, RepositoryError } from "@upstreamhq/contracts";
 import type {
 	Checkout,
+	ConfigurationError,
 	Group,
 	Instance,
 	LogEntry,
-	RepositoryError,
 	Snapshot,
 	StartError,
 } from "@upstreamhq/contracts";
@@ -53,11 +53,18 @@ export class Runtime extends Context.Service<
 		readonly changes: Stream.Stream<Snapshot>;
 		/** Adds the repository that contains the directory, with all of its worktrees. */
 		register(directory: string): Effect.Effect<Snapshot, RepositoryError>;
-		/** Reads worktrees and configuration again. Instances whose service is gone are stopped. */
+		/**
+		 * Reads worktrees and configuration again. Instances whose service is gone are stopped.
+		 * What cannot be read keeps its instances, but they cannot start until a later refresh.
+		 */
 		readonly refresh: Effect.Effect<Snapshot>;
-		start(id: string): Effect.Effect<Instance, InstanceNotFound | StartError>;
+		start(
+			id: string,
+		): Effect.Effect<Instance, InstanceNotFound | ConfigurationError | StartError>;
 		stop(id: string): Effect.Effect<Instance, InstanceNotFound>;
-		restart(id: string): Effect.Effect<Instance, InstanceNotFound | StartError>;
+		restart(
+			id: string,
+		): Effect.Effect<Instance, InstanceNotFound | ConfigurationError | StartError>;
 		logs(
 			id: string,
 			options: { isFollowing: boolean },
@@ -98,6 +105,15 @@ export class Runtime extends Context.Service<
 				);
 			};
 
+			const configurationProblemOf = (id: string) => {
+				const instance = instances.get(id);
+				// A request can still hold an instance that a refresh has just removed.
+				if (instance === undefined) return "The service is no longer configured";
+				return (
+					repositories.get(instance.repositoryId)?.problem ?? instance.checkout.problem
+				);
+			};
+
 			const describe = Effect.fnUntraced(function* (instance: RegisteredInstance) {
 				return {
 					id: instance.id,
@@ -110,6 +126,7 @@ export class Runtime extends Context.Service<
 					url: gateway.urlOf(instance.id),
 					target: yield* instance.supervisor.target,
 					process: yield* instance.supervisor.process,
+					configurationProblem: configurationProblemOf(instance.id),
 				} satisfies Instance;
 			});
 
@@ -154,9 +171,11 @@ export class Runtime extends Context.Service<
 				}
 
 				const scope = yield* Scope.fork(instancesScope);
-				const supervisor = yield* makeInstance({ definition, onChange: notify }).pipe(
-					Scope.provide(scope),
-				);
+				const supervisor = yield* makeInstance({
+					definition,
+					configurationProblem: Effect.sync(() => configurationProblemOf(details.id)),
+					onChange: notify,
+				}).pipe(Scope.provide(scope));
 				instances.set(details.id, { ...details, scope, supervisor });
 				yield* routes.register(gateway.hostnameOf(details.id), supervisor.target);
 			});
@@ -170,8 +189,6 @@ export class Runtime extends Context.Service<
 						? { ...checkout, config: known.config }
 						: checkout;
 				});
-				repositories.set(discovered.id, { ...discovered, checkouts, problem: null });
-
 				const definitions = checkouts.flatMap((checkout) => {
 					const { config } = checkout;
 					if (config === null) return [];
@@ -188,12 +205,22 @@ export class Runtime extends Context.Service<
 				const removed = [...instances.values()].filter(
 					({ id, repositoryId }) => repositoryId === discovered.id && !currentIds.has(id),
 				);
-				yield* Effect.forEach(removed, removeInstance, { concurrency: "unbounded" });
 				yield* Effect.forEach(definitions, putInstance);
+				// Clearing the problem allows starts, so every instance needs its new command first.
+				repositories.set(discovered.id, { ...discovered, checkouts, problem: null });
+				yield* Effect.forEach(removed, removeInstance, { concurrency: "unbounded" });
 			});
 
 			const refreshRepository = (repository: RegisteredRepository) =>
 				discoverRepository(repository.path).pipe(
+					// Without its own `.git`, Git answers for a repository in a parent directory.
+					Effect.filterOrFail(
+						({ id }) => id === repository.id,
+						({ path }) =>
+							new RepositoryError({
+								message: `${repository.path} is no longer a Git repository of its own. Git found ${path} instead.`,
+							}),
+					),
 					Effect.flatMap(putRepository),
 					Effect.catch((error) =>
 						Effect.sync(() =>

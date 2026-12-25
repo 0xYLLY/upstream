@@ -18,6 +18,11 @@ const formatSnapshot = (snapshot: Snapshot) => {
 							`    ${instance.id}`,
 							`      ${instance.process.status}, served by ${instance.target.kind} (${instance.target.url})`,
 							`      ${instance.url}`,
+							...(instance.configurationProblem === null
+								? []
+								: [
+										"      cannot start or restart until you fix the problem above",
+									]),
 						]
 					: [],
 			),

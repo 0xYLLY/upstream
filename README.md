@@ -53,6 +53,8 @@ Upstream sends each request to one target. If the local process fails, the clien
 
 After you add a worktree or change `upstream.yaml`, press Refresh or run `upstream refresh`. A running process keeps its old command until you restart it.
 
+If Upstream cannot read an `upstream.yaml` file or a repository when it refreshes, the affected services keep running and you can still stop them. You cannot start or restart them until you fix the problem and refresh again. The dashboard and `upstream status` show the reason.
+
 ## Use the command line
 
 These commands talk to a running `upstream ui`. In this repository, put `pnpm run` before each one.

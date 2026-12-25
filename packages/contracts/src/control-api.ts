@@ -16,6 +16,13 @@ export class InstanceNotFound extends Schema.TaggedError<InstanceNotFound>()(
 	{ httpApiStatus: 404 },
 ) {}
 
+/** The service cannot start until its configuration is readable again. */
+export class ConfigurationError extends Schema.TaggedError<ConfigurationError>()(
+	"ConfigurationError",
+	{ message: Schema.String },
+	{ httpApiStatus: 409 },
+) {}
+
 export class StartError extends Schema.TaggedError<StartError>()(
 	"StartError",
 	{ message: Schema.String },
@@ -43,7 +50,7 @@ class InstancesGroup extends HttpApiGroup.make("instances")
 		HttpApiEndpoint.post("start", "/:id/start", {
 			params: instanceParams,
 			success: InstanceSchema,
-			error: [InstanceNotFound, StartError],
+			error: [InstanceNotFound, ConfigurationError, StartError],
 		}),
 		HttpApiEndpoint.post("stop", "/:id/stop", {
 			params: instanceParams,
@@ -53,7 +60,7 @@ class InstancesGroup extends HttpApiGroup.make("instances")
 		HttpApiEndpoint.post("restart", "/:id/restart", {
 			params: instanceParams,
 			success: InstanceSchema,
-			error: [InstanceNotFound, StartError],
+			error: [InstanceNotFound, ConfigurationError, StartError],
 		}),
 		HttpApiEndpoint.get("logs", "/:id/logs", {
 			params: instanceParams,

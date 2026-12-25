@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 
-import type { Instance } from "@upstreamhq/contracts";
+import type { Instance, Snapshot } from "@upstreamhq/contracts";
 import { AddRepositoryForm } from "./components/add-repository-form";
 import { CheckoutSection } from "./components/checkout-section";
 import { InstanceRow } from "./components/instance-row";
 import { LogPanel } from "./components/log-panel";
-import { Navigation } from "./components/navigation";
+import { keepFilter, Navigation } from "./components/navigation";
 import type { Filter } from "./components/navigation";
 import { addRepository, controlInstance, refreshRepositories, useSnapshot } from "./runtime";
 
@@ -17,14 +17,30 @@ const matches = (instance: Instance, filter: Filter) => {
 };
 
 export function App() {
-	const [filter, setFilter] = useState<Filter>(null);
-	const [selectedId, setSelectedId] = useState<string | null>(null);
-	const [failure, setFailure] = useState<string | null>(null);
 	const { snapshot, isConnected } = useSnapshot();
 
 	if (snapshot === null) {
 		return <p className={"empty"}>{isConnected ? "Loading…" : "Connecting to the runtime…"}</p>;
 	}
+
+	return <Dashboard isConnected={isConnected} snapshot={snapshot} />;
+}
+
+type DashboardProps = {
+	isConnected: boolean;
+	snapshot: Snapshot;
+};
+
+export function Dashboard(props: DashboardProps) {
+	const { isConnected, snapshot } = props;
+
+	const [filter, setFilter] = useState<Filter>(null);
+	const [selectedId, setSelectedId] = useState<string | null>(null);
+	const [failure, setFailure] = useState<string | null>(null);
+
+	const keptFilter = keepFilter(filter, snapshot);
+	// Store the reset, or the old filter would apply again when its group comes back.
+	if (keptFilter !== filter) setFilter(keptFilter);
 
 	const selected = snapshot.instances.find(({ id }) => id === selectedId);
 	const visible = snapshot.instances.filter((instance) => matches(instance, filter));
@@ -62,7 +78,7 @@ export function App() {
 				{snapshot.repositories.flatMap((repository) => {
 					if (filter?.kind === "repository" && filter.id !== repository.id) return [];
 
-					return repository.checkouts.flatMap((checkout) => {
+					const sections = repository.checkouts.flatMap((checkout) => {
 						const instances = visible.filter(
 							({ checkoutId }) => checkoutId === checkout.id,
 						);
@@ -92,6 +108,18 @@ export function App() {
 							</CheckoutSection>
 						);
 					});
+					if (sections.length === 0 && filter?.kind === "group") return [];
+
+					return (
+						<Fragment key={repository.id}>
+							{repository.problem !== null && (
+								<p className={"problem"}>
+									{repository.name}: {repository.problem}
+								</p>
+							)}
+							{sections}
+						</Fragment>
+					);
 				})}
 			</main>
 

@@ -16,7 +16,8 @@ const describeProcess = (process: ProcessState) =>
 export function InstanceRow(props: Props) {
 	const { isSelected, instance, onAction, onSelect } = props;
 
-	const { service, url, target, process, command } = instance;
+	const { service, url, target, process, command, configurationProblem } = instance;
+	const isBlocked = configurationProblem !== null;
 	const isActive = process.status === "starting" || process.status === "running";
 
 	return (
@@ -35,11 +36,20 @@ export function InstanceRow(props: Props) {
 					{url}
 				</a>
 				<code>{command}</code>
+				{isBlocked && (
+					<span className={"muted"}>
+						To start or restart this service, fix the problem above and refresh.
+					</span>
+				)}
 			</div>
 			<div className={"actions"}>
 				{isActive ? (
 					<>
-						<button type={"button"} onClick={() => onAction("restart")}>
+						<button
+							type={"button"}
+							disabled={isBlocked}
+							onClick={() => onAction("restart")}
+						>
 							Restart
 						</button>
 						<button type={"button"} onClick={() => onAction("stop")}>
@@ -50,7 +60,7 @@ export function InstanceRow(props: Props) {
 					<button
 						className={"primary"}
 						type={"button"}
-						disabled={process.status === "stopping"}
+						disabled={isBlocked || process.status === "stopping"}
 						onClick={() => onAction("start")}
 					>
 						Start
