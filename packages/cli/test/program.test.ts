@@ -1,10 +1,10 @@
-import { NodeServices } from "@effect/platform-node";
 import { assert, describe, it } from "@effect/vitest";
 import { Effect, Schema } from "effect";
 import { TestConsole } from "effect/testing";
 
 import { PROTOCOL_VERSION, RuntimeInfoSchema } from "@upstreamhq/contracts";
 import packageJson from "../package.json" with { type: "json" };
+import { layerNode } from "../src/domains/node/layer";
 import { runProgram } from "../src/program";
 
 const decodeRuntimeInfo = Schema.decodeUnknownEffect(Schema.fromJsonString(RuntimeInfoSchema));
@@ -20,13 +20,13 @@ describe("upstream", () => {
 				protocolVersion: PROTOCOL_VERSION,
 				version: packageJson.version,
 			});
-		}).pipe(Effect.provide(NodeServices.layer)),
+		}).pipe(Effect.provide(layerNode)),
 	);
 
 	it.effect("rejects an unknown command", () =>
 		Effect.gen(function* () {
 			const error = yield* Effect.flip(runProgram(["unknown"]));
 			assert.strictEqual(error._tag, "ShowHelp");
-		}).pipe(Effect.provide(NodeServices.layer)),
+		}).pipe(Effect.provide(layerNode)),
 	);
 });
