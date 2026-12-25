@@ -40,7 +40,7 @@ jobs:
           echo "${{ matrix.sha256 }}  ${{ matrix.archive }}" | sha256sum -c -
           mkdir blood
           case "${{ matrix.archive }}" in
-            *.zip) unzip -q "${{ matrix.archive }}" -d blood ;;
+            *.zip) /c/Windows/System32/tar.exe -xf "${{ matrix.archive }}" -C blood ;;
             *) tar -xzf "${{ matrix.archive }}" -C blood ;;
           esac
           cd "blood/${{ matrix.bin }}"
