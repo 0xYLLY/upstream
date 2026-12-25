@@ -9,6 +9,7 @@ const RUNTIME_URL = "http://localhost:4780";
 
 export default defineConfig(({ command }) => ({
 	plugins: [react()],
+	build: { license: { fileName: "license.json" } },
 	server: {
 		// The runtime only accepts requests that name its own origin.
 		proxy: {

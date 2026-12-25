@@ -79,7 +79,7 @@ Add `--json` for machine-readable output from every command except `logs` and `s
 
 ## Build a single executable
 
-This step needs Node.js 26.9 or later. Everything else also works with Node.js 24.
+This step needs an official Node.js download, version 26.9 or later. CI uses 26.15.1. Everything else also works with Node.js 24.
 
 ```sh
 pnpm run package
@@ -90,7 +90,7 @@ It writes `packages/cli/dist/upstream`, or `upstream.exe` on Windows. The file c
 - It runs only on the operating system and processor type that built it.
 - It is about 100 MB, because it contains Node.js.
 - It is not signed, so Windows may warn before running a downloaded copy.
-- It does not include the license notices of Node.js and the bundled packages. Add them before you give the file to anyone else.
+- If you give it to anyone else, include `packages/cli/LICENSE` and, from `packages/cli/dist`, `THIRD-PARTY-NOTICES.md` and `NODE-LICENSE`. The archives that CI builds contain all three.
 - It uses Node.js features that are still in development, so test it again after you change the Node.js version.
 
 ## Work on the dashboard

@@ -12,7 +12,9 @@
 		"upstream": "./dist/main.mjs"
 	},
 	"files": [
-		"dist"
+		"dist/main.mjs",
+		"dist/THIRD-PARTY-NOTICES.md",
+		"dist/dashboard"
 	],
 	"type": "module",
 	"exports": {

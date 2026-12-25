@@ -3,6 +3,7 @@ import { join, relative, resolve, sep } from "node:path";
 
 import { defineConfig } from "tsdown";
 
+import { findNodeLicense } from "./build/notices.ts";
 import base from "./tsdown.config.ts";
 
 const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
@@ -18,6 +19,7 @@ const files = globSync("**/*", { cwd: dashboard, withFileTypes: true })
 
 export default defineConfig({
 	...base,
+	copy: [base.copy, { from: findNodeLicense(), to: "dist", rename: "NODE-LICENSE" }],
 	exe: {
 		fileName: "upstream",
 		outDir: "dist",

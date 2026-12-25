@@ -20,6 +20,9 @@
 		"test": {
 			"dependsOn": ["transit"]
 		},
+		"@upstreamhq/cli#test": {
+			"dependsOn": ["transit", "build"]
+		},
 		"@upstreamhq/compat.suite#test": {
 			"dependsOn": ["^build"],
 			"env": ["UPSTREAM_EXECUTABLE"],

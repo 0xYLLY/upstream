@@ -10,6 +10,7 @@
 - List the CLI's runtime packages under `devDependencies`. `tsdown` bundles them into `dist/main.mjs`.
 - `packages/cli` builds after `apps/dashboard` and copies its `dist` to `dist/dashboard`.
 - `pnpm run package` needs Node.js 26.9 or later. Keep `build` and `check` working on the version in `.node-version`.
+- `files` in `packages/cli/package.json` lists what npm ships. Update it and `test/npm-package.test.ts` when the build writes a new file.
 - `compat/suite` tests the executable from outside. Do not import CLI source into it.
 - Workspace packages resolve to source through the `@upstreamhq/dev.src` condition in `tsconfig.base.json`. Builds use `dist`.
 - `tsdown` rewrites the `exports` field of `packages/*/package.json`. Commit the result.
