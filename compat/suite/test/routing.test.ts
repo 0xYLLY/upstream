@@ -271,6 +271,30 @@ layer(TestLayer, { excludeTestServices: true })("routing", (it) => {
 		}),
 	);
 
+	it.effect("stops a service that is still starting", () =>
+		Effect.gen(function* () {
+			const fs = yield* FileSystem.FileSystem;
+			const path = yield* Path.Path;
+			const { workspace, runtime, snapshot } = yield* setup();
+			const { instances } = runtime.client;
+			const { id, url } = findInstance(snapshot, "shop");
+			const hold = path.join(workspace.shop, "hold");
+			yield* fs.writeFileString(hold, "");
+
+			const { process: starting } = yield* instances.start({ params: { id } });
+			if (starting.status !== "starting") return assert.fail(`It is ${starting.status}`);
+			const stopped = yield* instances.stop({ params: { id } });
+			assert.strictEqual(stopped.process.status, "stopped");
+			assert.isFalse(isProcessAlive(starting.pid));
+
+			yield* fs.remove(hold);
+			assert.strictEqual((yield* fetchText(url)).headers[TARGET_HEADER], "dev");
+			yield* instances.start({ params: { id } });
+			yield* waitForStatus(runtime, id, "running");
+			assert.strictEqual((yield* fetchText(url)).headers[TARGET_HEADER], "local");
+		}),
+	);
+
 	it.effect("keeps running when clients reset their upgrade requests", () =>
 		Effect.gen(function* () {
 			const { runtime, snapshot } = yield* setup();
