@@ -3,7 +3,7 @@ import { Argument, Command, Flag } from "effect/cli";
 import { HttpServer } from "effect/http";
 
 import { layerControlServer, ShutdownSignal } from "../features/control";
-import { RouteTable } from "../features/routing";
+import { Gateway, RouteTable } from "../features/routing";
 import { Runtime } from "../features/runtime";
 import { RuntimePlatform } from "../platform";
 import { CommandFailed } from "./command-failed";
@@ -13,6 +13,7 @@ const DEFAULT_GATEWAY_PORT = 4781;
 
 const serve = Effect.fnUntraced(function* (directories: readonly string[], isJson: boolean) {
 	const { address } = yield* HttpServer.HttpServer;
+	const gateway = yield* Gateway;
 	const runtime = yield* Runtime;
 	const shutdown = yield* ShutdownSignal;
 
@@ -34,7 +35,10 @@ const serve = Effect.fnUntraced(function* (directories: readonly string[], isJso
 			? JSON.stringify({ url, port })
 			: `Upstream is running at ${url}\nPress Ctrl+C to stop it and the processes it started.`,
 	);
-	yield* Deferred.await(shutdown);
+	yield* Deferred.await(shutdown).pipe(
+		Effect.raceFirst(gateway.failure),
+		Effect.mapError(({ message }) => new CommandFailed({ message })),
+	);
 });
 
 export const ui = Command.make(

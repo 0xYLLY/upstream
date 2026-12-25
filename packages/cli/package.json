@@ -38,6 +38,7 @@
 		"@upstreamhq/dashboard": "workspace:*",
 		"effect": "catalog:",
 		"httpxy": "^0.5.6",
+		"portless": "0.19.0",
 		"tla-ts": "catalog:",
 		"tsdown": "catalog:",
 		"typescript": "catalog:",

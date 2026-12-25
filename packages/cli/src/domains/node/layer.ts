@@ -15,7 +15,7 @@ const layerRuntimePlatform = Layer.succeed(RuntimePlatform, {
 	dashboardDirectory: fileURLToPath(new URL("./dashboard", import.meta.url)),
 	layer: ({ controlPort, gatewayPort }) =>
 		Layer.mergeAll(
-			layerGateway({ port: gatewayPort }),
+			layerGateway({ port: gatewayPort }).pipe(Layer.provide(NodeServices.layer)),
 			layerLocalPorts,
 			NodeHttpServer.layer(createServer, {
 				host: "127.0.0.1",

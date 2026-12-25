@@ -129,6 +129,7 @@ layer(TestLayer, { excludeTestServices: true })("control", (it) => {
 			assert.strictEqual(unknown.exitCode, 1);
 			assert.include(unknown.stderr, "No instance has the id unknown");
 			yield* run("shutdown");
+			assert.strictEqual(yield* runtime.exitCode, 0);
 		}),
 	);
 

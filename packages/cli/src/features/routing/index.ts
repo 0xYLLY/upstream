@@ -1,2 +1,2 @@
-export { Gateway, TARGET_HEADER } from "./gateway";
+export { Gateway, GatewayError, TARGET_HEADER } from "./gateway";
 export { RouteTable } from "./route-table";

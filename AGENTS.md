@@ -9,6 +9,7 @@
 - `packages/contracts` holds only the schemas that cross a process boundary.
 - List the CLI's runtime packages under `devDependencies`. `tsdown` bundles them into `dist/main.mjs`.
 - `packages/cli` builds after `apps/dashboard` and copies its `dist` to `dist/dashboard`.
+- The build copies the published Portless files to `dist/portless` unchanged. Pin the exact version. When you update it, check the license in `packages/cli/third-party/portless`, the timeouts in `README.md` and the environment in `packages/cli/src/domains/node/portless.ts`.
 - `pnpm run package` needs Node.js 26.9 or later. Keep `build` and `check` working on the version in `.node-version`.
 - `compat/suite` tests the executable from outside. Do not import CLI source into it.
 - Workspace packages resolve to source through the `@upstreamhq/dev.src` condition in `tsconfig.base.json`. Builds use `dist`.
