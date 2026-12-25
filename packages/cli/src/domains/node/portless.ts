@@ -1,7 +1,8 @@
 import { realpathSync } from "node:fs";
 import { get } from "node:http";
+import { join } from "node:path";
 
-import { Effect, Fiber, FileSystem, Schedule, Schema, Stream } from "effect";
+import { Console, Effect, Fiber, FileSystem, Schedule, Schema, Stream } from "effect";
 import { HttpServerError } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -16,6 +17,37 @@ type Options = {
 };
 
 const MAX_ERROR_LENGTH = 2000;
+
+/** Portless only warns when it cannot listen on `::1`, where clients may connect first. */
+const findPort = (requested: number) =>
+	bindOnce(requested).pipe(
+		Effect.tap((port) =>
+			bindOnce(port, "::1").pipe(
+				Effect.catchIf(
+					({ code }) => code === "EADDRNOTAVAIL" || code === "EAFNOSUPPORT",
+					() => Effect.void,
+				),
+			),
+		),
+		Effect.retry({ times: 5, while: () => requested === 0 }),
+	);
+
+const makeStateDirectory = Effect.gen(function* () {
+	const fs = yield* FileSystem.FileSystem;
+	const directory = yield* Effect.acquireRelease(
+		fs.makeTempDirectory({ prefix: "upstream-portless-" }),
+		(path) =>
+			fs.remove(path, { recursive: true, force: true }).pipe(
+				// On Windows, a stopped process can hold its working directory for a moment.
+				Effect.retry({ times: 20, schedule: Schedule.spaced("100 millis") }),
+				Effect.catch(({ message }) =>
+					Console.error(`Could not remove ${path}: ${message}`),
+				),
+			),
+	);
+	// On Windows, watching a path that contains a short 8.3 name crashes the proxy.
+	return realpathSync.native(directory);
+});
 
 const StatusSchema = Schema.fromJsonString(
 	Schema.Struct({ routes: Schema.Array(Schema.Struct({ hostname: Schema.String })) }),
@@ -72,10 +104,8 @@ export const startPortless = Effect.fnUntraced(
 		const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
 		// Portless would ask for elevated privileges or accept another proxy that already listens.
-		const port = yield* bindOnce(options.port);
-		const directory = yield* fs.makeTempDirectoryScoped({ prefix: "upstream-portless-" });
-		// On Windows, watching a path that contains a short 8.3 name crashes the proxy.
-		const stateDirectory = realpathSync.native(directory);
+		const port = yield* findPort(options.port);
+		const stateDirectory = yield* makeStateDirectory;
 
 		const spawn = Effect.fnUntraced(function* (
 			args: readonly string[],
@@ -122,6 +152,18 @@ export const startPortless = Effect.fnUntraced(
 			},
 			Effect.scoped,
 			Effect.mapError(({ message }) => new GatewayError({ message })),
+			// On Windows, a change fails if the proxy is reading the routes file.
+			Effect.retry({
+				schedule: Schedule.spaced("100 millis"),
+				while: ({ message }) => /\b(EPERM|EACCES|EBUSY)\b/.test(message),
+			}),
+			Effect.timeoutOrElse({
+				duration: "15 seconds",
+				orElse: () =>
+					Effect.fail(
+						new GatewayError({ message: "A Portless command did not finish in time." }),
+					),
+			}),
 		);
 
 		const proxy = yield* spawn(
@@ -138,14 +180,12 @@ export const startPortless = Effect.fnUntraced(
 			),
 		);
 
-		/** Portless applies a change to its routes a moment after the command returns. */
-		const awaitHostnames = (hostnames: readonly string[]) =>
-			readHostnames(port).pipe(
-				Effect.map((served) => hostnames.every((hostname) => served.has(hostname))),
+		const waitUntil = <E>(check: Effect.Effect<boolean, E>) =>
+			check.pipe(
 				Effect.orElseSucceed(() => false),
 				Effect.repeat({
 					schedule: Schedule.spaced("50 millis"),
-					until: (isServed) => isServed,
+					until: (isDone) => isDone,
 				}),
 				Effect.timeoutOrElse({
 					duration: "15 seconds",
@@ -157,7 +197,12 @@ export const startPortless = Effect.fnUntraced(
 				Effect.raceFirst(failure),
 			);
 
-		yield* awaitHostnames([]);
+		// Portless writes this file once it listens. Another proxy could answer on the port instead.
+		yield* waitUntil(
+			fs
+				.readFileString(join(stateDirectory, "proxy.pid"))
+				.pipe(Effect.map((pid) => Number(pid) === proxy.handle.pid)),
+		);
 
 		const published = new Set<string>();
 
@@ -169,15 +214,18 @@ export const startPortless = Effect.fnUntraced(
 				if (missing.length === 0) return;
 				yield* Effect.forEach(
 					missing,
-					(id) =>
-						run(["alias", id, String(options.targetPort)]).pipe(
-							// On Windows, the command fails if the proxy is reading the routes file.
-							Effect.retry({ times: 5, schedule: Schedule.spaced("100 millis") }),
-						),
+					(id) => run(["alias", id, String(options.targetPort)]),
 					// Each command starts a process.
 					{ concurrency: 4, discard: true },
 				).pipe(Effect.raceFirst(failure));
-				yield* awaitHostnames(missing.map((id) => `${id}.localhost`));
+				// Portless applies a change to its routes a moment after the command returns.
+				yield* waitUntil(
+					readHostnames(port).pipe(
+						Effect.map((served) =>
+							missing.every((id) => served.has(`${id}.localhost`)),
+						),
+					),
+				);
 				for (const id of missing) published.add(id);
 			}),
 			withdraw: Effect.fnUntraced(function* (instanceId: string) {

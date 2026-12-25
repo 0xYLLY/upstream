@@ -7,11 +7,11 @@ import { LocalPorts, PortError } from "../../features/instances";
 const LOOPBACK_ADDRESSES = ["127.0.0.1", "::1"];
 
 /** Checks that the port can be bound, and picks a free one for port 0. The port is free again after. */
-export const bindOnce = (requested: number) =>
-	Effect.callback<number, Error>((resume) => {
+export const bindOnce = (requested: number, host = "127.0.0.1") =>
+	Effect.callback<number, NodeJS.ErrnoException>((resume) => {
 		const server = createServer();
 		server.once("error", (error) => resume(Effect.fail(error)));
-		server.listen(requested, "127.0.0.1", () => {
+		server.listen(requested, host, () => {
 			const address = server.address();
 			const port = typeof address === "object" && address !== null ? address.port : 0;
 			server.close(() => resume(Effect.succeed(port)));

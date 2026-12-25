@@ -1,9 +1,13 @@
+import { createServer } from "node:http";
+import type { Server } from "node:http";
+
 import { NodeServices } from "@effect/platform-node";
 import { assert, layer } from "@effect/vitest";
 import { Effect, FileSystem, Layer, Path, Schedule } from "effect";
 import { FetchHttpClient } from "effect/http";
 
 import { startDevServer } from "./support/dev-server";
+import { runExecutable } from "./support/executable";
 import {
 	decodeServiceReply,
 	fetchText,
@@ -58,6 +62,28 @@ const waitForExit = (pid: number) =>
 		Effect.repeat({ schedule: Schedule.spaced("50 millis"), while: (isAlive) => isAlive }),
 		Effect.timeout("10 seconds"),
 	);
+
+/** Answers as a Portless proxy that something else started. */
+const startOtherProxy = (host: string) =>
+	Effect.acquireRelease(
+		Effect.callback<{ server: Server; port: number }>((resume) => {
+			const server = createServer((_request, response) => {
+				response.writeHead(200, { [PORTLESS_HEADER]: "1" });
+				response.end(JSON.stringify({ routes: [] }));
+			});
+			server.once("error", (error) => resume(Effect.die(error)));
+			server.listen(0, host, () => {
+				const address = server.address();
+				if (typeof address === "object" && address !== null)
+					resume(Effect.succeed({ server, port: address.port }));
+			});
+		}),
+		({ server }) =>
+			Effect.callback<void>((resume) => {
+				server.close(() => resume(Effect.void));
+				server.closeAllConnections();
+			}),
+	).pipe(Effect.map(({ port }) => port));
 
 layer(TestLayer, { excludeTestServices: true })("portless", (it) => {
 	it.effect("serves both targets and upgrades, but not the dashboard", () =>
@@ -149,6 +175,26 @@ layer(TestLayer, { excludeTestServices: true })("portless", (it) => {
 			assert.strictEqual((yield* fetchText(other.url)).headers[TARGET_HEADER], "dev");
 		}),
 	);
+
+	// Windows lets a program listen on 127.0.0.1 while another one holds 0.0.0.0.
+	for (const host of ["0.0.0.0", "::1"]) {
+		it.effect(`does not start when another proxy has the port on ${host}`, () =>
+			Effect.gen(function* () {
+				const port = yield* startOtherProxy(host);
+				const result = yield* runExecutable([
+					"ui",
+					"--port",
+					"0",
+					"--gateway-port",
+					String(port),
+					"--json",
+				]);
+				assert.strictEqual(result.exitCode, 1);
+				assert.strictEqual(result.stdout, "");
+				assert.include(result.stderr, "Choose other ports");
+			}),
+		);
+	}
 
 	it.effect("stops the runtime and its services when Portless stops", () =>
 		Effect.gen(function* () {
