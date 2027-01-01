@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="up-salmon" x1="12" y1="38" x2="56" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316" />
+      <stop offset="52%" stop-color="#FB7185" />
+      <stop offset="100%" stop-color="#FDA4AF" />
+    </linearGradient>
+    <linearGradient id="up-wave" x1="58" y1="44" x2="6" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4" />
+      <stop offset="100%" stop-color="#14B8A6" />
+    </linearGradient>
+  </defs>
+  <g id="upstream-mark">
+    <circle cx="15" cy="18" r="2.1" fill="#5EEAD4" opacity="0.88" />
+    <circle cx="20.5" cy="12" r="1.4" fill="#5EEAD4" opacity="0.65" />
+    <path d="M24 17.5 C28 9.5, 36.5 8.5, 40.5 14.5 C35 14.5, 29.5 15.8, 24 17.5 Z" fill="#F43F5E" />
+    <path d="M18 33 C13 28, 7.5 26.5, 5.5 28.5 C7.5 32.5, 8.5 35.5, 7.5 41.5 C10.5 42.5, 16 39, 19.5 36.5 Z" fill="#EA580C" />
+    <path d="M16 34.5 C21.5 17.5, 39.5 9.5, 56.5 15.5 C57.8 16, 57.8 18, 56.5 19.5 C49.5 30.5, 34 37.5, 18.5 38 C16.2 38, 15.2 36.5, 16 34.5 Z" fill="url(#up-salmon)" />
+    <path d="M22.5 33.5 C32.5 32, 43 27.5, 50.5 20.5" stroke="#FFF1F2" stroke-width="2.3" stroke-linecap="round" opacity="0.72" fill="none" />
+    <path d="M41.5 17.5 C40.2 21.2, 40.8 24.5, 43 26" stroke="#881337" stroke-width="1.8" stroke-linecap="round" opacity="0.38" fill="none" />
+    <path d="M40.5 28 C37.8 33.5, 33 38, 28.5 38.2 C30.5 34.2, 34.5 30.5, 40.5 28 Z" fill="#F43F5E" />
+    <circle cx="47.5" cy="18" r="2.8" fill="#0F172A" />
+    <circle cx="48.4" cy="17.1" r="1" fill="#FFFFFF" />
+    <path d="M58 43.5 C48 41.5, 39 48.5, 28 46.5 C19 45, 12 47.5, 6 51.5" stroke="url(#up-wave)" stroke-width="4.2" stroke-linecap="round" fill="none" />
+    <path d="M54 52 C44.5 50.5, 36.5 56, 26.5 54.5 C19.5 53.5, 14 55.5, 10 58" stroke="#38BDF8" stroke-width="3" stroke-linecap="round" opacity="0.65" fill="none" />
+  </g>
+</svg>
