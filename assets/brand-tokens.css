@@ -1,0 +1,43 @@
+/* Upstream Brand Tokens (1C.6 — Deep Navy + Emerald / Sky / Coral)
+ * Drop-in light/dark surface and semantic status tokens for Upstream UI.
+ */
+
+:root {
+	color-scheme: light dark;
+
+	/* Surfaces & Ink */
+	--upstream-bg: light-dark(#f4f6fa, #0e1525);
+	--upstream-surface: light-dark(#ffffff, #131d32);
+	--upstream-surface-elevated: light-dark(#f8fafc, #152036);
+	--upstream-surface-subtle: light-dark(#f1f5f9, #121c2e);
+	--upstream-terminal-bg: light-dark(#0f172a, #0a0f1b);
+	--upstream-border: light-dark(#d7dfea, #22304a);
+	--upstream-border-strong: light-dark(#cbd5e1, #304468);
+
+	--upstream-text: light-dark(#0f172a, #f1f5f9);
+	--upstream-text-muted: light-dark(#64748b, #94a3b8);
+	--upstream-text-subtle: light-dark(#64748b, #64748b);
+
+	/* Brand Accent (reserved for brand chrome & primary Start CTA) */
+	--upstream-brand: light-dark(#e11d48, #fb7185);
+	--upstream-brand-hover: light-dark(#be123c, #fda4af);
+	--upstream-brand-text: light-dark(#ffffff, #0f172a);
+	--upstream-brand-warm: #f97316;
+
+	/* Semantic Status: Local (Emerald) */
+	--upstream-local: light-dark(#047857, #34d399);
+	--upstream-local-text: light-dark(#047857, #6ee7b7);
+	--upstream-local-surface: light-dark(#d1fae5, rgba(52, 211, 153, 0.16));
+	--upstream-local-border: light-dark(#a7f3d0, rgba(52, 211, 153, 0.34));
+
+	/* Semantic Status: Dev Fallback (Sky Blue) */
+	--upstream-dev: light-dark(#0369a1, #38bdf8);
+	--upstream-dev-text: light-dark(#0369a1, #7dd3fc);
+	--upstream-dev-surface: light-dark(#e0f2fe, rgba(56, 189, 248, 0.15));
+	--upstream-dev-border: light-dark(#bae6fd, rgba(56, 189, 248, 0.3));
+
+	/* Semantic Status: Error / Exited (Red) */
+	--upstream-danger: light-dark(#b91c1c, #fca5a5);
+	--upstream-danger-surface: light-dark(#fee2e2, #1b1626);
+	--upstream-danger-border: light-dark(#fecaca, #592638);
+}
